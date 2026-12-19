@@ -36,6 +36,7 @@ pydantic>=2.9
 python-multipart>=0.0.10
 httpx>=0.27
 websockets>=12.0
+cryptography>=42
 
 # --- real (optional) detector backends and the trained ml/ identity model ---
 # The standalone backend/ server these were originally installed for has been

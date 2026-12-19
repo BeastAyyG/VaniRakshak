@@ -34,7 +34,13 @@ REAL_CODECS = ("g711u", "g711a", "amrnb_12k2", "amrwb_12k65")
 def find_ffmpeg() -> Optional[str]:
     exe = shutil.which("ffmpeg")
     if exe:
-        return exe
+        try:
+            encoders = subprocess.run([exe, "-hide_banner", "-encoders"], capture_output=True, text=True, timeout=10).stdout
+        except Exception:
+            return None
+        if "libopencore_amrnb" in encoders and "libvo_amrwbenc" in encoders:
+            return exe
+        return None
     base = Path(os.environ.get("LOCALAPPDATA", "")) / "Microsoft" / "WinGet" / "Packages"
     for p in base.glob("Gyan.FFmpeg*/**/bin/ffmpeg.exe"):
         return str(p)
