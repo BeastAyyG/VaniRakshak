@@ -2,8 +2,9 @@
 
 Manifest columns: trial_id,condition,group_id,label,attack_id.
 Scores columns: seed,trial_id,condition,score,predict_spoof.
-One row per trial + condition in the manifest and per seed + trial + condition
-in each scores file. Labels: bonafide/spoof. Decisions: 0 or 1, from the
+Each manifest trial must cover all five conditions. Each scores file must cover
+all three seeds for every manifest row. Verify the trial roster separately
+against the frozen source manifest; missing whole trials cannot be inferred. Labels: bonafide/spoof. Decisions: 0 or 1, from the
 model's separately dev-calibrated threshold. Score finiteness is checked;
 this tool does not calibrate, compute EER, or implement the historical gate.
 Pass --min-spoof-n per the signed protocol, not from observed test results.
@@ -47,8 +48,14 @@ def audit(manifest, baseline, candidate, min_spoof_n):
         if identity.setdefault(trial, item) != item:
             raise ValueError(f"Trial metadata changed across conditions: {trial}")
         trials[key] = item
-    if {cond for _, cond in trials} != CONDITIONS:
-        raise ValueError("Missing condition in locked manifest")
+    if not trials:
+        raise ValueError("Empty locked manifest")
+    # Score files can agree with a manifest that accidentally omits a row.
+    # Check the full per-trial grid before deriving the expected score keys.
+    for trial in identity:
+        missing = sorted(cond for cond in CONDITIONS if (trial, cond) not in trials)
+        if missing:
+            raise ValueError(f"Incomplete condition grid for trial {trial}: {', '.join(missing)}")
     expected = {(seed, trial, cond) for seed in SEEDS for trial, cond in trials}
     def decisions(f):
         data = {}
@@ -123,7 +130,30 @@ def self_test():
             assert reason in str(e), str(e)
         else:
             raise AssertionError(f"Accepted malformed input: {reason}")
-    print("PASS: paired counts; missing, nonfinite, duplicate and unexpected predictions rejected")
+    # A second attack remains eligible when the candidate’s worst attack row
+    # is removed from the manifest and from both prediction exports.
+    def without_g711u(text, prefix):
+        return "".join(line for line in text.splitlines(keepends=True)
+                       if not line.startswith(prefix))
+    m2 = raw[0] + "".join(f"s2,{c},group-s2,spoof,control\n" for c in sorted(CONDITIONS))
+    s2 = "".join(f"{k},s2,{c},0.1,1\n" for k in sorted(SEEDS) for c in sorted(CONDITIONS))
+    candidate2 = raw[2].replace(",s,g711u,0.9,1", ",s,g711u,0.9,0")
+    complete = (m2, raw[2] + s2, candidate2 + s2)
+    full = audit(*(io.StringIO(s) for s in complete), 1)
+    assert full["trials"] == 15
+    assert all(x["candidate_worst_narrowband"]["condition"] == "g711u"
+               and x["candidate_worst_narrowband"]["candidate_pct"] == 100
+               for x in full["by_seed"])
+    incomplete = (without_g711u(complete[0], "s,g711u,"),
+                  *("".join(line for line in s.splitlines(keepends=True)
+                             if ",s,g711u," not in line) for s in complete[1:]))
+    try:
+        audit(*(io.StringIO(s) for s in incomplete), 1)
+    except ValueError as e:
+        assert "Incomplete condition grid for trial s: g711u" in str(e), str(e)
+    else:
+        raise AssertionError("Accepted an incomplete locked grid")
+    print("PASS: paired counts; invalid predictions and incomplete locked trial grids rejected")
 
 def main():
     p=argparse.ArgumentParser(description=__doc__)
