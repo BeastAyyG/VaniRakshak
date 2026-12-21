@@ -29,7 +29,14 @@ import kotlin.random.Random
 class VaniStreamingClient(
     private val wsUrl: String,
     private val callerId: String = "",
-    private val claimedIdentity: String = ""
+    private val claimedIdentity: String = "",
+    /** 2 opts in to verdict-v2.r1 (docs/PROTOCOL.md section 10); 1 keeps the legacy handshake. */
+    private val verdictSchema: Int = 1,
+    /** v2 only: none | explicit | server_default_anchor. */
+    private val targetMode: String = "none",
+    private val targetUserId: String? = null,
+    /** v2 only: sent as target.peer_id and echoed back in identity.target.peer_id. */
+    val peerId: String? = null
 ) {
 
     companion object {
@@ -47,10 +54,14 @@ class VaniStreamingClient(
      */
     var onVerdictJson: ((JSONObject) -> Unit)? = null
     /**
-     * Typed events (see ScoringWireAdapter). Fires for typed v2 verdicts, which
-     * need no legacy risk fields; independent of onVerdictJson.
+     * Every classified inbound event (ack, v2 verdict, reset ack, policy state,
+     * rejection, error, close), on the main thread. v2 verdicts need none of
+     * the legacy risk fields. Independent of onVerdictJson.
      */
-    var onTypedEvent: ((ScoringWireAdapter.Event.Typed) -> Unit)? = null
+    var onEvent: ((ScoringWireAdapter.Event) -> Unit)? = null
+    /** 2 once a v2 ack was seen; 1 if a v2 session was requested but an old server answered. Null before the ack. */
+    @Volatile var negotiatedSchema: Int? = null
+        private set
     /** A chunk could not be queued (no handshake, no socket, or send refused). */
     var onDeliveryFailure: (() -> Unit)? = null
     /** Scorer session ended or replaced; earlier windows are gone server-side. */
@@ -108,6 +119,17 @@ class VaniStreamingClient(
         return ok
     }
 
+    /**
+     * Send a v2 control event (evidence_reset, resync) as a text frame.
+     * False when there is no live, handshaken socket: the caller must treat
+     * the event as undelivered.
+     */
+    fun sendControl(event: JSONObject): Boolean {
+        val ws = socket
+        if (!handshakeSent || ws == null) return false
+        return ws.send(event.toString())
+    }
+
     fun stop() {
         manualClose = true
         handshakeSent = false
@@ -147,7 +169,10 @@ class VaniStreamingClient(
             if (everConnected) mainHandler.post { onSessionReset?.invoke("reconnect") }
             everConnected = true
             attempt = 0
-            val handshake = JSONObject().apply {
+            negotiatedSchema = null
+            val handshake = if (verdictSchema == 2) {
+                ScoringWireAdapter.buildHandshake(sessionId, targetMode, targetUserId, peerId, callerId)
+            } else JSONObject().apply {
                 put("session_id", sessionId)
                 put("sample_rate", SAMPLE_RATE)
                 put("caller_id", callerId)
@@ -163,9 +188,15 @@ class VaniStreamingClient(
         }
 
         override fun onMessage(webSocket: WebSocket, text: String) {
-            (ScoringWireAdapter.classify(text) as? ScoringWireAdapter.Event.Typed)?.let { typed ->
-                typed.sessionId?.let { sessionId = it }
-                mainHandler.post { onTypedEvent?.invoke(typed) }
+            if (verdictSchema == 2) {
+                val ev = ScoringWireAdapter.classify(text)
+                if (ev is ScoringWireAdapter.Event.Ack) {
+                    negotiatedSchema = if (ev.verdictSchema == 2) 2 else 1
+                    ev.sessionId?.let { sessionId = it }
+                }
+                if (ev !is ScoringWireAdapter.Event.LegacyVerdict && ev !is ScoringWireAdapter.Event.Unknown) {
+                    mainHandler.post { onEvent?.invoke(ev) }
+                }
             }
             try {
                 val raw = JSONObject(text)

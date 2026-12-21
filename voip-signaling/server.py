@@ -2,7 +2,10 @@
 r"""VaniRakshak VoIP signaling server (Phase 2).
 
 JSON-over-WebSocket call signaling for the VaniRakshak Call feature.
-Listens on 0.0.0.0:8001, endpoint /ws/signal.
+Listens on 127.0.0.1:8001 by default (loopback only), endpoint /ws/signal.
+Set VR_SIGNALING_HOST (a Tailscale or LAN address, or 0.0.0.0) and optionally
+VR_SIGNALING_PORT to expose it deliberately; a non-loopback bind logs a
+warning. This endpoint has no authentication.
 
 Run:  C:\VaniRakshak\.venv\Scripts\python.exe server.py
 Logs: C:\vr-out\voip-build-logs\signaling.log  (via launch_signaling.cmd)
@@ -11,13 +14,42 @@ Full protocol: SIGNALING_PROTOCOL.md (voip-build docs).
 """
 
 import asyncio
+import ipaddress
 import json
+import os
 import time
 
 import websockets
 
-HOST = "0.0.0.0"
-PORT = 8001
+DEFAULT_HOST = "127.0.0.1"
+DEFAULT_PORT = 8001
+
+
+def resolve_bind(env=None):
+    """Return (host, port) from VR_SIGNALING_HOST / VR_SIGNALING_PORT.
+
+    Default is loopback. A blank value counts as unset, so an empty variable
+    can never widen the bind. Raises ValueError for a bad port.
+    """
+    env = os.environ if env is None else env
+    host = (env.get("VR_SIGNALING_HOST") or "").strip() or DEFAULT_HOST
+    port_s = (env.get("VR_SIGNALING_PORT") or "").strip()
+    port = int(port_s) if port_s else DEFAULT_PORT
+    if not 1 <= port <= 65535:
+        raise ValueError("VR_SIGNALING_PORT out of range: %d" % port)
+    return host, port
+
+
+def is_loopback(host):
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+HOST, PORT = resolve_bind()
 ENDPOINT = "/ws/signal"
 
 # user_id -> websocket
@@ -247,6 +279,8 @@ async def handler(ws, *args):
 
 
 async def main():
+    if not is_loopback(HOST):
+        log("WARNING: listening on non-loopback %s (VR_SIGNALING_HOST); endpoint has no authentication" % HOST)
     async with websockets.serve(handler, HOST, PORT, max_size=1 << 20):
         log("signaling server listening on %s:%d%s" % (HOST, PORT, ENDPOINT))
         await asyncio.get_running_loop().create_future()

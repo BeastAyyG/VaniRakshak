@@ -37,9 +37,11 @@ import kotlin.math.sqrt
  * WebRTC DataChannel ("voip-pcm"). Each side therefore scores the REMOTE
  * party's voice on its own device: incoming DataChannel PCM goes straight
  * into VaniStreamingClient.sendPcm(), which speaks the documented scorer
- * wire protocol (JSON handshake, then binary int16-LE PCM). Verdict frames
- * come back through VaniStreamingClient.onVerdictJson and are mapped to the
- * in-call banner by VoipVerdictPolicy. No second AudioRecord is opened, so
+ * wire protocol (v2 JSON handshake, then binary int16-LE PCM). Verdicts are
+ * verdict-v2.r1 envelopes (docs/PROTOCOL.md section 10) delivered through
+ * VaniStreamingClient.onEvent and gated by VerdictV2Gate; the banner follows the
+ * server policy.action only (VoipVerdictPolicy and p_spoof are no longer used
+ * on this path). No second AudioRecord is opened, so
  * there is no mic contention with WebRTC.
  *
  * PROVENANCE: the relayed PCM is the peer's microphone (or its test feeder),
@@ -73,8 +75,14 @@ class VoipCallManager(
         fun onStreamStatus(status: StreamStatus) {}
         /** A scorer result was withheld; [reason] says why (stale, wrong peer, not fresh, ...). */
         fun onVerdictRejected(reason: InvalidationReason) {}
-        /** Typed v2 verdict that passed the freshness/source gate. Raw payload for D to render. */
-        fun onTypedVerdict(event: ScoringWireAdapter.Event.Typed, status: StreamStatus) {}
+        /**
+         * verdict-v2.r1 result that passed the source, session, peer, seq and epoch
+         * checks. [authorized] already includes freshness, latch and acoustic
+         * availability; acoustic.score is uncalibrated and carries no label.
+         */
+        fun onVerdictV2(verdict: ScoringWireAdapter.V2Verdict, authorized: Boolean, status: StreamStatus) {}
+        /** An evidence_reset was due (wire reason). No earlier verdict authorizes any more. */
+        fun onEvidenceInvalidated(reason: String) {}
     }
 
     companion object {
@@ -94,6 +102,9 @@ class VoipCallManager(
     @Volatile private var pcmChannelOpen = false
     private var streamingClient: VaniStreamingClient? = null
     @Volatile private var tracker: RemoteStreamTracker? = null
+    @Volatile private var gate: VerdictV2Gate? = null
+    @Volatile private var v2Negotiated: Boolean? = null
+    private var expiryRunnable: Runnable? = null
     private val sequencer = PcmFrameSequencer()
     @Volatile private var micMuted = false
     private var lastMarkerMs = 0L
@@ -211,10 +222,13 @@ class VoipCallManager(
 
     private fun stopCallResources() {
         tracker?.let { t ->
-            t.end()
+            t.end() // fires evidence_reset(call_end) while the scorer socket is still open
             emitStatus(t, force = true)
         }
         tracker = null
+        gate = null
+        v2Negotiated = null
+        cancelExpiry()
         micMuted = false
         runCatching { adm?.setMicrophoneMute(false) }
         runCatching { streamingClient?.stop() }
@@ -506,7 +520,7 @@ class VoipCallManager(
     }
 
     private fun beginStream(callId: String, peer: String) {
-        tracker = RemoteStreamTracker(callId, peer)
+        tracker = RemoteStreamTracker(callId, peer).also { it.onInvalidated = ::onStreamInvalidated }
         lastStatusKey = null
         synchronized(micLock) { sequencer.newGeneration(); micPos = 0 }
     }
@@ -681,12 +695,19 @@ class VoipCallManager(
 
     private fun startScoring() {
         val peer = activePeer ?: "unknown"
+        val g = VerdictV2Gate(expectedPeerId = peer)
+        gate = g
+        v2Negotiated = null
+        // v2 is opt-in; no claimed_identity; no enrolled target is known for a
+        // VoIP peer, so target.mode = none and peer_id rides under target.
         val client = VaniStreamingClient(
             wsUrl = "ws://$scorerHost:8000/ws/stream",
-            callerId = "voip:$peer"
+            callerId = "voip:$peer",
+            verdictSchema = 2,
+            targetMode = "none",
+            peerId = peer
         )
-        client.onVerdictJson = { json -> if (client === streamingClient) handleVerdictJson(json) }
-        client.onTypedEvent = { ev -> if (client === streamingClient) handleTypedEvent(ev) }
+        client.onEvent = { ev -> if (client === streamingClient) handleScoringEvent(client, g, ev) }
         client.onDeliveryFailure = {
             if (client === streamingClient) tracker?.let { it.onDeliveryFailure(); emitStatus(it) }
         }
@@ -706,25 +727,146 @@ class VoipCallManager(
         }
         streamingClient = client
         client.start()
-        testLog("scoring_started peer=$peer")
+        testLog("scoring_started peer=$peer schema=2")
     }
 
-    /** Gate shared by legacy and typed results. Returns the origin when allowed. */
-    private fun gateVerdict(
-        callId: String? = null, peer: String? = null, gen: Long? = null, windowEnd: Long? = null
-    ): AudioOrigin? {
-        val t = tracker ?: return null
-        val d = t.acceptVerdict(SystemClock.elapsedRealtime(), callId, peer, gen, windowEnd)
-        if (!d.accepted) {
-            val reason = d.reason ?: InvalidationReason.NOT_FRESH
-            mainHandler.post {
-                listener.onVerdictRejected(reason)
-                listener.onBanner(VoipBanner(VoipBannerLevel.NEUTRAL, "No current scoring evidence", "withheld: $reason"))
-                testLog("verdict_withheld reason=$reason")
-            }
-            return null
+    /** Tracker invalidation (any thread) -> evidence_reset, mapped per PROTOCOL 10.6. */
+    private fun onStreamInvalidated(r: InvalidationReason) {
+        val g = gate ?: return
+        val reason = VerdictV2Gate.resetReasonFor(r) ?: return
+        cancelExpiry()
+        mainHandler.post { listener.onEvidenceInvalidated(reason) }
+        if (reason == "reconnect") {
+            // New scorer session: the reset is owed on it and is sent after its ack.
+            g.onReconnect()
+            return
         }
-        return d.origin
+        val client = streamingClient ?: return
+        g.requestReset(reason)?.let { sendReset(client, it) }
+    }
+
+    private fun sendReset(client: VaniStreamingClient, cmd: ResetCommand) {
+        val ok = client.sendControl(
+            ScoringWireAdapter.buildEvidenceReset(
+                cmd.eventId, cmd.epoch, cmd.reason, cmd.peerId, SystemClock.elapsedRealtime().toDouble()
+            )
+        )
+        testLog("evidence_reset reason=${cmd.reason} epoch=${cmd.epoch} sent=$ok")
+    }
+
+    private fun handleScoringEvent(client: VaniStreamingClient, g: VerdictV2Gate, ev: ScoringWireAdapter.Event) {
+        val now = SystemClock.elapsedRealtime()
+        when (ev) {
+            is ScoringWireAdapter.Event.Ack -> {
+                if (ev.verdictSchema != 2) {
+                    // Old server ignored the v2 opt-in: legacy fields are never acoustic evidence.
+                    v2Negotiated = false
+                    testLog("scoring_legacy_only_server")
+                    listener.onBanner(
+                        VoipBanner(VoipBannerLevel.NEUTRAL, "Acoustic evidence unavailable", "legacy_only_evidence")
+                    )
+                    return
+                }
+                v2Negotiated = true
+                g.bindSession(ev.sessionId ?: client.sessionId, ev.epoch)
+                testLog("scoring_ack epoch=${ev.epoch} rev=${ev.contractRevision}")
+                if (g.takeReconnectResetOwed()) g.requestReset("reconnect")?.let { sendReset(client, it) }
+            }
+            is ScoringWireAdapter.Event.Verdict -> handleVerdictV2(g, ev.verdict, now)
+            is ScoringWireAdapter.Event.ResetAck -> {
+                testLog("evidence_reset_ack epoch=${ev.epoch} fresh_window=${ev.freshWindowRequired}")
+                g.onResetAck(ev.eventId, ev.epoch)?.let { sendReset(client, it) }
+            }
+            is ScoringWireAdapter.Event.PolicyState ->
+                g.onPolicyState(ev.epoch)?.let { sendReset(client, it) }
+            is ScoringWireAdapter.Event.Rejected -> {
+                testLog("event_rejected reason=${ev.reason} epoch=${ev.epoch}")
+                if (g.onEventRejected(ev.eventId, ev.reason)) client.sendControl(ScoringWireAdapter.buildResync())
+            }
+            is ScoringWireAdapter.Event.Error -> {
+                testLog("scoring_error code=${ev.code} field=${ev.field}")
+                listener.onBanner(VoipBanner(VoipBannerLevel.NEUTRAL, "Scoring unavailable", "server error ${ev.code}"))
+            }
+            ScoringWireAdapter.Event.SessionClosed -> {
+                g.onReconnect()
+                cancelExpiry()
+                listener.onBanner(VoipBanner(VoipBannerLevel.NEUTRAL, "Scoring session closed", "UNASSESSED"))
+            }
+            is ScoringWireAdapter.Event.Malformed -> {
+                g.revoke() // an unparsable result is never authorization, and clears the previous one
+                cancelExpiry()
+                testLog("verdict_malformed ${ev.reason}")
+                listener.onVerdictRejected(InvalidationReason.MALFORMED_VERDICT)
+            }
+            else -> {}
+        }
+    }
+
+    private fun handleVerdictV2(g: VerdictV2Gate, v: ScoringWireAdapter.V2Verdict, now: Long) {
+        if (v2Negotiated != true) return
+        val t = tracker ?: return
+        val src = t.acceptVerdict(now)
+        if (!src.accepted) return withheld(src.reason ?: InvalidationReason.NOT_FRESH)
+        val d = g.acceptVerdict(v, now)
+        if (!d.accepted) return withheld(d.reason ?: InvalidationReason.NOT_FRESH)
+        val status = t.status(now)
+        val banner = labelled(v2Banner(v, d.authorized), src.origin)
+        listener.onVerdictV2(v, d.authorized, status)
+        listener.onBanner(banner)
+        testLog(
+            "verdict_v2 seq=${v.seq} epoch=${v.epoch} action=${v.policy.action} acoustic=${v.acoustic.status} " +
+                "authorized=${d.authorized} origin=${src.origin}"
+        )
+        scheduleExpiry(g, v.seq)
+    }
+
+    private fun withheld(reason: InvalidationReason) {
+        listener.onVerdictRejected(reason)
+        listener.onBanner(VoipBanner(VoipBannerLevel.NEUTRAL, "No current scoring evidence", "withheld: $reason"))
+        testLog("verdict_withheld reason=$reason")
+    }
+
+    /**
+     * Banner from the server action only. No acoustic level or label is
+     * derived (A: no approved boundary); acoustic is shown as an uncalibrated
+     * number or as unavailable, never as reassurance.
+     */
+    private fun v2Banner(v: ScoringWireAdapter.V2Verdict, authorized: Boolean): VoipBanner {
+        val level = when (v.policy.action) {
+            ScoringWireAdapter.Action.BLOCK -> VoipBannerLevel.RED
+            ScoringWireAdapter.Action.CHALLENGE -> VoipBannerLevel.AMBER
+            else -> VoipBannerLevel.NEUTRAL
+        }
+        val title = when {
+            v.policy.action == ScoringWireAdapter.Action.ALLOW && !authorized -> "Server action ALLOW, not authorizing"
+            v.policy.action == ScoringWireAdapter.Action.UNASSESSED -> "Not assessed"
+            else -> "Server action: ${v.policy.action}"
+        }
+        val acoustic = when (v.acoustic.status) {
+            ScoringWireAdapter.AcousticStatus.AVAILABLE -> "acoustic score %.3f (uncalibrated)".format(v.acoustic.score)
+            else -> "acoustic ${v.acoustic.status.name.lowercase()} (${v.acoustic.reason ?: "no reason"})"
+        }
+        val latch = if (v.policy.latchActive) ", latched" else ""
+        return VoipBanner(level, title, "seq=${v.seq} epoch=${v.epoch} $acoustic$latch")
+    }
+
+    private fun scheduleExpiry(g: VerdictV2Gate, seq: Long) {
+        cancelExpiry()
+        val exp = g.expiresAtLocalMs() ?: return
+        val r = Runnable {
+            if (g === gate && g.lastVerdict()?.seq == seq && !g.authorizedAt(SystemClock.elapsedRealtime())) {
+                listener.onVerdictRejected(InvalidationReason.EXPIRED)
+                listener.onBanner(VoipBanner(VoipBannerLevel.NEUTRAL, "Scoring evidence expired", "UNASSESSED"))
+                testLog("verdict_expired seq=$seq")
+            }
+        }
+        expiryRunnable = r
+        mainHandler.postDelayed(r, (exp - SystemClock.elapsedRealtime()).coerceAtLeast(0))
+    }
+
+    private fun cancelExpiry() {
+        expiryRunnable?.let { mainHandler.removeCallbacks(it) }
+        expiryRunnable = null
     }
 
     private fun labelled(b: VoipBanner, origin: AudioOrigin?): VoipBanner {
@@ -733,36 +875,6 @@ class VoipCallManager(
             title = (if (feeder) "TEST FEEDER: " else "") + b.title,
             detail = b.detail + ", source=" + (origin?.name ?: "unknown") + ", cooperative-relay(unverified playback)"
         )
-    }
-
-    private fun handleVerdictJson(json: JSONObject) {
-        val pSpoof = json.optDouble("p_spoof", Double.NaN)
-        if (pSpoof.isNaN() || pSpoof.isInfinite()) return
-        val origin = gateVerdict() ?: return
-        val tier = json.optString("tier", null)
-        val tierOverride = json.optJSONObject("metrics")?.optString("tier_override", null)
-        val banner = labelled(VoipVerdictPolicy.decide(pSpoof, tier, tierOverride), origin)
-        mainHandler.post {
-            listener.onBanner(banner)
-            testLog(
-                "verdict p_spoof=%.4f tier=%s override=%s banner=%s".format(pSpoof, tier, tierOverride, banner.level)
-            )
-        }
-    }
-
-    /**
-     * Typed v2 result: routed without risk_score/p_spoof. Banner stays
-     * neutral because v2 thresholds are not approved; D renders the payload.
-     */
-    private fun handleTypedEvent(ev: ScoringWireAdapter.Event.Typed) {
-        val origin = gateVerdict(ev.callId, ev.peer, ev.generation, ev.windowEndSample) ?: return
-        val t = tracker ?: return
-        val status = t.status(SystemClock.elapsedRealtime())
-        mainHandler.post {
-            listener.onTypedVerdict(ev, status)
-            listener.onBanner(labelled(VoipBanner(VoipBannerLevel.NEUTRAL, "Scoring result received", "typed verdict"), origin))
-            testLog("typed_verdict accepted origin=$origin gen=${status.generation} epoch=${status.epoch}")
-        }
     }
 
     // ------------------------------------------------------------------

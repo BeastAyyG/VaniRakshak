@@ -1,6 +1,5 @@
 package com.vericall
 
-import com.vericall.audio.ScoringWireAdapter
 import com.vericall.voip.AudioOrigin
 import com.vericall.voip.DecodedPayload
 import com.vericall.voip.FrameDecision
@@ -12,7 +11,6 @@ import com.vericall.voip.PcmFrameSequencer
 import com.vericall.voip.RemoteStreamTracker
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
-import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -248,27 +246,5 @@ class RemoteAudioProvenanceTest {
         assertEquals(InvalidationReason.UNFRAMED_SOURCE, (u as FrameDecision.Reject).reason)
         val v = send(t, PcmFrame(AudioOrigin.VERIFIED_RECEIVED_MEDIA, false, 1, 0, 0, 5, marker(1)), 20)
         assertEquals(InvalidationReason.SOURCE_MISMATCH, (v as FrameDecision.Reject).reason)
-    }
-
-    // ---- wire adapter (provisional names; see ScoringWireAdapter) ----
-
-    @Test fun typedEventRoutesWithoutLegacyRiskFields() {
-        val e = ScoringWireAdapter.classify(
-            """{"type":"verdict_v2","session_id":"s1","call_id":"c","stream_generation":4,"window_end_sample":4800,
-               "acoustic":{"spoof_score":null}}"""
-        )
-        assertTrue(e is ScoringWireAdapter.Event.Typed)
-        e as ScoringWireAdapter.Event.Typed
-        assertNull(e.spoofScore); assertEquals(4L, e.generation); assertEquals(4800L, e.windowEndSample)
-        val byVersion = ScoringWireAdapter.classify("""{"schema_version":2,"acoustic":{"spoof_score":0.31}}""")
-        assertEquals(0.31, (byVersion as ScoringWireAdapter.Event.Typed).spoofScore!!, 1e-9)
-    }
-
-    @Test fun legacyAckUnknownAndMalformedAreDistinct() {
-        assertTrue(ScoringWireAdapter.classify("""{"risk_score":10,"p_spoof":0.1}""") is ScoringWireAdapter.Event.Legacy)
-        assertTrue(ScoringWireAdapter.classify("""{"type":"session_ack","session_id":"x"}""") is ScoringWireAdapter.Event.Ack)
-        assertTrue(ScoringWireAdapter.classify("""{"type":"something"}""") is ScoringWireAdapter.Event.Unknown)
-        assertTrue(ScoringWireAdapter.classify("not json") is ScoringWireAdapter.Event.Malformed)
-        assertTrue(ScoringWireAdapter.classify("""{"schema_version":2,"acoustic":{"spoof_score":"NaN"}}""") is ScoringWireAdapter.Event.Malformed)
     }
 }

@@ -5,7 +5,8 @@ enum class InvalidationReason {
     MUTE, GAP, LOSS, REPLACEMENT, RECONNECT, CALL_END, WRONG_PEER,
     STALE_GENERATION, DUPLICATE_OR_LATE, OVERLAP, DELIVERY_FAILURE,
     UNFRAMED_SOURCE, MALFORMED_FRAME, SOURCE_MISMATCH, SOURCE_CHANGED,
-    EXPIRED, NOT_FRESH, WINDOW_OUT_OF_EPOCH
+    EXPIRED, NOT_FRESH, WINDOW_OUT_OF_EPOCH,
+    WRONG_SESSION, STALE_EPOCH, EPOCH_AHEAD, RESET_PENDING, MALFORMED_VERDICT
 }
 
 enum class Freshness { NO_EVIDENCE, FRESH, WARMING, INVALIDATED }
@@ -86,6 +87,13 @@ class RemoteStreamTracker(
     private var muted = false
     private var lastReason: InvalidationReason? = null
 
+    /**
+     * Called (under this tracker's lock; keep it short) each time evidence is
+     * invalidated, so the owner can send evidence_reset. Repeated mute markers
+     * fire once.
+     */
+    @Volatile var onInvalidated: ((InvalidationReason) -> Unit)? = null
+
     @Synchronized
     fun onFrame(payload: DecodedPayload, fromCallId: String, fromPeer: String, nowMs: Long): FrameDecision {
         if (ended) return FrameDecision.Reject(InvalidationReason.CALL_END)
@@ -134,9 +142,10 @@ class RemoteStreamTracker(
             lastSeq = frame.seq
             generation = frame.generation
             origin = frame.origin
+            val wasMuted = muted
             muted = true
             lastArrivalMs = nowMs
-            invalidate(InvalidationReason.MUTE)
+            if (!wasMuted) invalidate(InvalidationReason.MUTE)
             return FrameDecision.Reject(InvalidationReason.MUTE)
         }
         if (newEpoch || muted) {
@@ -244,6 +253,7 @@ class RemoteStreamTracker(
     }
 
     private fun invalidate(r: InvalidationReason) {
+        onInvalidated?.invoke(r)
         invalidated = true
         lastReason = r
         epochSamples = 0

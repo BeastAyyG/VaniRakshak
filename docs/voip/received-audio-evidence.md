@@ -52,21 +52,43 @@ records that, as a sender claim.
   source change, scorer reconnect, delivery failure, call end. Rejects duplicate/late, old generation,
   wrong call/peer, feeder when LIVE_MIC is expected. `playbackClaimAllowed` is always false.
 - `VaniStreamingClient`: `sendPcm` returns Boolean and fires `onDeliveryFailure`; `onSessionReset`
-  on reconnect/closure; `onTypedEvent` for typed verdicts (no `risk_score` needed).
-- `VoipCallManager`: stamps frames, `setMuted()`, gates every verdict (legacy and typed), drops results
-  from replaced clients. Listener gains default-bodied `onStreamStatus`, `onVerdictRejected`, `onTypedVerdict`.
+  on reconnect/closure; `onEvent` for every v2 event (no `risk_score` needed), `sendControl` for evidence_reset/resync.
+- `VoipCallManager`: stamps frames, `setMuted()`, gates every verdict (source freshness, then `VerdictV2Gate`), drops results
+  from replaced clients. Listener gains default-bodied `onStreamStatus`, `onVerdictRejected`, `onVerdictV2`, `onEvidenceInvalidated`.
 
-## Seam to reconcile with A (provisional, isolated in `ScoringWireAdapter`)
+## Wire: verdict-v2.r1 (A, VR-A commit 6f79097)
 
-Candidate names, all unapproved: typed marker `type` in {`verdict_v2`,`verdict.v2`} or `schema_version`>=2;
-optional echoes `call_id`, `peer`, `stream_generation`, `window_end_sample`, `session_id`; score at
-`acoustic.spoof_score` (nullable, non-finite => malformed). Range checks, thresholds, identity and action
-fields are A's. The server does not yet echo `stream_generation`/`window_end_sample`; until it does,
-binding is by tracker state at receipt time, so a late verdict inside the expiry window can still be shown.
-The sender frame header is B-owned and not yet on the server wire; A needs the same `origin`/generation/seq/
-sample semantics in the handshake or window envelope to cross-check.
+B now speaks A's canonical contract (`docs/PROTOCOL.md` section 10). Names live in
+`ScoringWireAdapter`; no provisional names remain.
+
+- Handshake: `protocol.verdict_schema=2`, `sample_rate=16000`, unique `session_id`,
+  `target.mode=none` (no enrolled target is known for a VoIP peer), `target.peer_id=<peer>`.
+  `claimed_identity` is never sent. An old server answers with a v1 ack: B then reports
+  `legacy_only_evidence` and ignores flat verdicts.
+- Verdict: `type=verdict`, `schema_version=2`, `contract_revision=verdict-v2.r1`. Score is
+  `acoustic.score` in [0,1] (null unless `acoustic.status=available`). Non-finite, out-of-range,
+  unknown enums, a score on an unavailable window, a non-null `acoustic.label` and any missing
+  required block are malformed and revoke the previous verdict. B never reads `legacy.*` and
+  never derives an acoustic level or label.
+- Binding (`VerdictV2Gate`): session via `session_id`, peer via `identity.target.peer_id`,
+  evidence generation via `epoch`, strictly increasing `seq`. Expiry maps the server's
+  `expires_at_ms` onto the local clock using `issued_at_ms` (offset per verdict), so clock skew
+  between devices does not matter. `latch.active` or `interlock_active` is sticky for the session.
+  Authorizing needs ALLOW + `authorizes` + `acoustic.available` + no latch + unexpired + current
+  epoch + no reset pending + fresh PCM source evidence. `playbackClaimAllowed` stays false.
+- Reset: tracker invalidation sends `evidence_reset` (unique `event_id`, current epoch, reason,
+  `peer_id`, finite `client_ts_ms`). Mapping: mute->mute, gap/overlap->gap, loss/delivery
+  failure->loss, replacement/source change->replacement, reconnect->reconnect (sent on the new
+  session after its ack), call end->call_end (sent before the socket closes). The old verdict stops
+  authorizing at once. Until `evidence_reset_ack`, every verdict is refused; after it the epoch
+  advances and older-epoch verdicts are late. A reset requested while one is unacked is queued.
+  `event_rejected` late/out_of_range triggers `resync` and one corrected reset; duplicate adopts
+  the epoch; wrong_peer/malformed stay failed closed.
+
+Open seams: A's server does not yet bind the client PCM header (origin/generation/seq/sample);
+only B knows which source fed the window. Server-side gap/loss detection is out of A's r1.
 
 ## Not verified
 
-Real calls, devices, microphone, receiver playback, relay/TURN behavior, server round trip with typed events,
-JNI tap. Tests are synthetic JVM tests (`RemoteAudioProvenanceTest`).
+Real calls, devices, microphone, receiver playback, relay/TURN behavior, a live round trip against A's v2 server,
+JNI tap. Tests are synthetic JVM tests (`RemoteAudioProvenanceTest`, `VerdictV2ContractTest`).
