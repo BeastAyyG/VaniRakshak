@@ -95,6 +95,8 @@ class VoipCallManager(
     companion object {
         private const val TAG = "VoipCall"
         const val TEST_TAG = "VOIPTEST"
+        /** Banner detail once the scorer socket has used up its retries. */
+        const val DETAIL_BACKEND_UNREACHABLE = "backend unreachable"
         private val factoryInit = AtomicBoolean(false)
         private const val PCM_FRAME_SAMPLES = 1600 // 100 ms @ 16 kHz
         private const val PCM_CHANNEL_LABEL = "voip-pcm"
@@ -741,8 +743,10 @@ class VoipCallManager(
         }
         client.onExhausted = {
             mainHandler.post {
+                g.revoke() // fail closed: nothing from this scorer authorizes any more
+                cancelExpiry()
                 listener.onBanner(
-                    VoipBanner(VoipBannerLevel.NEUTRAL, "Scoring unavailable", "backend unreachable")
+                    VoipBanner(VoipBannerLevel.NEUTRAL, "Scoring unavailable", DETAIL_BACKEND_UNREACHABLE)
                 )
                 testLog("scoring_exhausted")
             }

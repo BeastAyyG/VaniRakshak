@@ -214,6 +214,8 @@ class VoipCallActivity : AppCompatActivity() {
         override fun onBanner(banner: VoipBanner) {
             when {
                 banner.detail.contains("legacy_only_evidence") -> render(evidence.onLegacyOnly())
+                banner.title == "Scoring unavailable" && banner.detail == VoipCallManager.DETAIL_BACKEND_UNREACHABLE ->
+                    render(evidence.onScorerGaveUp(banner.detail))
                 banner.title == "Scoring unavailable" || banner.title == "Scoring session closed" ->
                     render(evidence.onUnavailable(banner.detail))
             }

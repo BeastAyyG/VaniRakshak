@@ -80,6 +80,8 @@ class VaniStreamingClient(
     /** Scorer session ended or replaced; earlier windows are gone server-side. */
     var onSessionReset: ((String) -> Unit)? = null
     var onStatus: ((String) -> Unit)? = null
+    /** Real socket state (STREAMING / RECONNECTING / OFFLINE), on the main thread. Never claims streaming while down. */
+    var onLink: ((VaniRiskBus.Link) -> Unit)? = null
     /** Fires when the stream dies permanently so the caller can fall back to on-device analysis. */
     var onExhausted: (() -> Unit)? = null
     /** Current session id (client-generated per PROTOCOL §1, ack may echo it). */
@@ -166,15 +168,20 @@ class VaniStreamingClient(
         if (manualClose) return
         if (attempt >= MAX_ATTEMPTS) {
             Log.w(TAG, "reconnect exhausted after $MAX_ATTEMPTS attempts")
+            emitLink(VaniRiskBus.Link.OFFLINE)
             mainHandler.post { onExhausted?.invoke() }
             return
         }
         val delay = BACKOFF_MS[attempt.coerceAtMost(BACKOFF_MS.lastIndex)] +
             Random.nextLong(0, 500)
         attempt++
+        emitLink(VaniRiskBus.Link.RECONNECTING)
         postStatus("Connection lost — retrying ($attempt/$MAX_ATTEMPTS)…")
         mainHandler.postDelayed({ connect() }, delay)
     }
+
+    /** Dropped after stop(): a late callback must never repaint a finished call as live. */
+    private fun emitLink(l: VaniRiskBus.Link) = mainHandler.post { if (!manualClose) onLink?.invoke(l) }
 
     private fun postStatus(s: String) = mainHandler.post { onStatus?.invoke(s) }
 
@@ -198,6 +205,7 @@ class VaniStreamingClient(
             webSocket.send(handshake.toString())
             handshakeSent = true
             Log.i(TAG, "ws connected, session=$sessionId")
+            emitLink(VaniRiskBus.Link.STREAMING)
             postStatus("Connected — streaming to forensic backend…")
         }
 
@@ -235,6 +243,7 @@ class VaniStreamingClient(
                 // Fast-fail the very first attempt so offline fallback kicks in
                 // without waiting through the whole backoff chain.
                 postStatus("Backend unreachable — using on-device analysis.")
+                emitLink(VaniRiskBus.Link.OFFLINE)
                 mainHandler.post { onExhausted?.invoke() }
                 return
             }

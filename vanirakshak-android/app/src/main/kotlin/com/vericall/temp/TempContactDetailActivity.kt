@@ -25,6 +25,7 @@ import com.vericall.model.RiskLevel
 import com.vericall.model.VaniContact
 import com.vericall.presentation.EvidenceMapper
 import com.vericall.presentation.EvidencePanel
+import com.vericall.presentation.GuardScreenText
 import com.vericall.presentation.Tone
 import com.vericall.shield.VaniIncidentLogger
 import com.vericall.shield.VaniScamShieldController
@@ -43,6 +44,9 @@ class TempContactDetailActivity : AppCompatActivity() {
     private var riskListener: ((VaniRiskBus.Snapshot) -> Unit)? = null
     private var amplitudeListener: ((Float) -> Unit)? = null
     private var latestSnapshot: VaniRiskBus.Snapshot? = null
+    private var linkListener: ((VaniRiskBus.Link) -> Unit)? = null
+    private var lastPanel: EvidencePanel? = null
+    private var callEnded = false
     private var challengeIssuedAtMs: Long = 0L
 
     private val speakerPollHandler = Handler(Looper.getMainLooper())
@@ -69,9 +73,11 @@ class TempContactDetailActivity : AppCompatActivity() {
 
         contact = resolveContact()
         isLiveCall = contact.id == "live_call"
+        callEnded = false
 
         bindCallerInfo(contact.name, contact.phone, contact.relation)
         bindNeutralVerdict()
+        if (!isLiveCall) binding.tvCallTimer.text = "On-device demo - not streaming"
 
         // Start real-time acoustic ingestion; UI + notification follow ACTUAL voice
         startLiveVoiceAnalysis()
@@ -133,8 +139,10 @@ class TempContactDetailActivity : AppCompatActivity() {
 
         contact = resolveContact()
         isLiveCall = contact.id == "live_call"
+        callEnded = false
         bindCallerInfo(contact.name, contact.phone, contact.relation)
         bindNeutralVerdict()
+        if (!isLiveCall) binding.tvCallTimer.text = "On-device demo - not streaming"
         startLiveVoiceAnalysis()
     }
 
@@ -182,11 +190,25 @@ class TempContactDetailActivity : AppCompatActivity() {
         VaniRiskBus.addAmplitudeListener(amplitudeListener!!)
 
         riskListener = { snapshot ->
-            latestSnapshot = snapshot
-            applyPanel(EvidenceMapper.fromSnapshot(snapshot))
-            renderServerVerdict(snapshot)
+            if (!callEnded) {
+                latestSnapshot = snapshot
+                val panel = EvidenceMapper.fromSnapshot(snapshot)
+                lastPanel = panel
+                applyPanel(panel)
+                renderServerVerdict(snapshot)
+            }
         }
         VaniRiskBus.addListener(riskListener!!)
+
+        // Header chip and badge follow the real link state; ENDED freezes the screen as a final summary.
+        linkListener = { link ->
+            runOnUiThread {
+                binding.tvCallTimer.text = GuardScreenText.chip(link)
+                binding.tvLiveStreamBadge.text = GuardScreenText.badge(link)
+                if (link == VaniRiskBus.Link.ENDED && !callEnded) showCallEnded()
+            }
+        }
+        VaniRiskBus.addLinkListener(linkListener!!)
 
         // If the service is already publishing, we are good.
         if (VaniRiskBus.last != null) return
@@ -202,8 +224,19 @@ class TempContactDetailActivity : AppCompatActivity() {
         if (!VaniCallRouter.startGuard(this, caller)) {
             // OS refused the foreground start, fall back to in-process analyzer.
             detachBusListeners()
+            binding.tvCallTimer.text = "On-device demo - not streaming"
             startDemoAnalyzer()
         }
+    }
+
+    /** Call over: stop live labels and updates, keep the last verdict as a labelled final summary. */
+    private fun showCallEnded() {
+        callEnded = true
+        detachBusListeners()
+        applyPanel(GuardScreenText.finalSummary(lastPanel))
+        binding.tvServerTier.visibility = View.VISIBLE
+        binding.tvServerTier.text = "Call ended. The verdict below is the final summary, not live."
+        binding.cardSpeakerphonePrompt.visibility = View.GONE
     }
 
     private fun startDemoAnalyzer() {
@@ -459,7 +492,7 @@ class TempContactDetailActivity : AppCompatActivity() {
 
     private fun checkSpeakerphoneState() {
         val audioManager = getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
-        if (isLiveCall && !audioManager.isSpeakerphoneOn) {
+        if (isLiveCall && !callEnded && !audioManager.isSpeakerphoneOn) {
             binding.cardSpeakerphonePrompt.visibility = View.VISIBLE
         } else {
             binding.cardSpeakerphonePrompt.visibility = View.GONE
@@ -544,6 +577,8 @@ class TempContactDetailActivity : AppCompatActivity() {
     private fun detachBusListeners() {
         riskListener?.let { VaniRiskBus.removeListener(it) }
         amplitudeListener?.let { VaniRiskBus.removeAmplitudeListener(it) }
+        linkListener?.let { VaniRiskBus.removeLinkListener(it) }
+        linkListener = null
         riskListener = null
         amplitudeListener = null
     }

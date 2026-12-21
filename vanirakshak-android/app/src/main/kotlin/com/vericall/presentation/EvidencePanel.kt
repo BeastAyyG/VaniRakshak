@@ -378,12 +378,14 @@ class EvidenceTracker {
     private var latchReason: String? = null
     private var latchSince: Long? = null
     private var base: EvidencePanel = EvidenceMapper.idle
+    /** The scorer gave up (retry limit hit): COLLECTING must not come back until a real verdict does. */
+    private var scorerGaveUp = false
 
     val panel: EvidencePanel get() = render()
 
     fun onCallActive(isActive: Boolean): EvidencePanel {
         if (!isActive) {
-            active = false; latched = false; restored = false; unknown = false; latchReason = null; latchSince = null
+            active = false; latched = false; restored = false; unknown = false; latchReason = null; latchSince = null; scorerGaveUp = false
             base = EvidenceMapper.idle
         } else if (!active) {
             active = true
@@ -402,6 +404,7 @@ class EvidenceTracker {
         }
         // A well-formed verdict states the latch itself, so it ends "unknown"; [authorized] already reflects it.
         unknown = false
+        scorerGaveUp = false
         base = EvidenceMapper.fromVerdict(v, authorized && !latched, origin)
         return render()
     }
@@ -419,17 +422,21 @@ class EvidenceTracker {
     }
 
     fun onInvalidated(wireReason: String): EvidencePanel {
+        if (scorerGaveUp) return render()
         base = EvidenceMapper.invalidated(wireReason)
         return render()
     }
 
     fun onStream(s: StreamStatus): EvidencePanel {
-        EvidenceMapper.fromStream(s)?.let { base = it }
+        if (!scorerGaveUp) EvidenceMapper.fromStream(s)?.let { base = it }
         return render()
     }
 
     fun onLegacyOnly(): EvidencePanel { base = EvidenceMapper.legacyOnly; return render() }
     fun onUnavailable(detail: String?): EvidencePanel { base = EvidenceMapper.unavailable(detail); return render() }
+
+    /** Retry limit reached: show "Scoring unavailable" and stay there (fail closed, nothing authorizes). */
+    fun onScorerGaveUp(detail: String?): EvidencePanel { scorerGaveUp = true; return onUnavailable(detail) }
 
     private fun render(): EvidencePanel = when {
         !active -> EvidenceMapper.idle

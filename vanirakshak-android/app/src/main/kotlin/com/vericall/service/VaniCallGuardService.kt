@@ -23,6 +23,7 @@ import com.vericall.model.VaniContact
 import com.vericall.shield.VaniCoercionOverlay
 import com.vericall.shield.VaniForegroundWatcher
 import com.vericall.shield.VaniScamShieldController
+import com.vericall.util.VaniCallRouter
 import com.vericall.util.VaniNotificationHelper
 import com.vericall.util.VaniRiskBus
 
@@ -85,6 +86,14 @@ class VaniCallGuardService : Service() {
         val phone = intent?.getStringExtra(VaniNotificationHelper.EXTRA_CALLER_PHONE) ?: ""
         val enrolled = intent?.getBooleanExtra(VaniNotificationHelper.EXTRA_CALLER_ENROLLED, false) ?: false
 
+        // RINGING, OFFHOOK and the guard screen can all start this service for the same call.
+        // One call = one session and one notification: later starts are no-ops.
+        if (!GuardStartGate.shouldStart(activePhone, phone)) {
+            android.util.Log.i(TAG, "Guard already running for this call; ignoring duplicate start")
+            return START_NOT_STICKY
+        }
+        activePhone = phone
+
         callerName = name
         android.util.Log.i(TAG, "Guard started for $name ($phone), enrolled=$enrolled")
 
@@ -93,11 +102,6 @@ class VaniCallGuardService : Service() {
         if (foregroundWatcher == null) {
             foregroundWatcher = VaniForegroundWatcher(this).apply { start() }
         }
-
-        // RINGING and OFFHOOK both start the service. Bail out before touching
-        // the notification, otherwise the second start would overwrite a live
-        // risk score with the neutral "analyzing" state.
-        if (analyzer != null && activePhone == phone) return START_NOT_STICKY
 
         VaniNotificationHelper.createChannels(this)
         val notif = VaniNotificationHelper.buildAnalyzingNotification(this, name, phone, enrolled)
@@ -115,7 +119,7 @@ class VaniCallGuardService : Service() {
         stopStreaming()
         fellBackToLocal = false
         latchedBlock = false
-        activePhone = phone
+        VaniRiskBus.publishLink(VaniRiskBus.Link.NONE)
 
         // Listen for the manual "Verify Speaker" broadcast (fired by the UI button).
         if (!verifyReceiverRegistered) {
@@ -172,6 +176,7 @@ class VaniCallGuardService : Service() {
     ) {
         val wsUrl = VaniBackendConfig.wsUrl(this)
         android.util.Log.i(TAG, "Starting server stream: $wsUrl")
+        VaniRiskBus.publishLink(VaniRiskBus.Link.CONNECTING)
         val client = VaniStreamingClient(wsUrl, callerId = phone).apply {
             onSnapshot = { snapshot ->
                 android.util.Log.i(
@@ -190,6 +195,7 @@ class VaniCallGuardService : Service() {
                 VaniScamShieldController.onRiskScoreUpdated(effective.risk)
                 VaniNotificationHelper.showLiveRiskNotification(this@VaniCallGuardService, name, phone, effective, enrolled)
             }
+            onLink = { VaniRiskBus.publishLink(it) }
             onExhausted = {
                 android.util.Log.w(TAG, "Server stream unreachable — offline fallback")
                 startLocalFallback(name, phone, enrolled, contact)
@@ -268,6 +274,7 @@ class VaniCallGuardService : Service() {
         if (fellBackToLocal) return
         fellBackToLocal = true
         stopStreaming()
+        VaniRiskBus.publishLink(VaniRiskBus.Link.OFFLINE)
         val who = contact ?: VaniContact(
             id = "live_call", name = name, phone = phone,
             relation = "Live incoming call", isVoiceEnrolled = enrolled
@@ -321,6 +328,7 @@ class VaniCallGuardService : Service() {
     private fun startArmedMode(name: String, phone: String, enrolled: Boolean, contact: VaniContact) {
         if (keywordTrigger != null) return
         android.util.Log.i(TAG, "Armed: listening for money-talk keywords, server idle")
+        VaniRiskBus.publishLink(VaniRiskBus.Link.ARMED)
         publishLatched(
             VaniRiskBus.Snapshot.status("Listening for money-talk (bank, OTP, UPI, payment…) — server wakes on match.",
                 listenState = VaniRiskBus.ListenState.LISTENING
@@ -410,4 +418,10 @@ class VaniCallGuardService : Service() {
         }
         super.onDestroy()
     }
+}
+
+/** Pure decision, unit-tested: is this start a new call? */
+object GuardStartGate {
+    fun shouldStart(activePhone: String?, phone: String): Boolean =
+        activePhone == null || !(activePhone == phone || VaniCallRouter.sameNumber(activePhone, phone))
 }
