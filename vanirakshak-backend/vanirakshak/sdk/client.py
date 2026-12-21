@@ -317,6 +317,7 @@ class VaniRakshakClient:
         transaction_value_inr: float = 0.0,
         target: Optional[dict] = None,
         verdict_schema: int = 2,
+        session_id: Optional[str] = None,
     ) -> "StreamClient":
         return StreamClient(
             host=self.host,
@@ -326,6 +327,7 @@ class VaniRakshakClient:
             transaction_value_inr=transaction_value_inr,
             target=target,
             verdict_schema=verdict_schema,
+            session_id=session_id,
         )
 
 
@@ -345,14 +347,20 @@ class StreamClient:
     ``none``. Note a legacy server resolves a blank claim to its loaded
     anchor on its own; the SDK cannot prevent that and marks such identity
     as unavailable.
+
+    ``session_id`` identifies the CALL. Reuse the same value for every
+    reconnect within one call: an active BLOCK latch is restored from it (see
+    :attr:`latch`). Generate a new one only for a new call. Omitted, a fresh id
+    is generated per StreamClient.
     """
 
     def __init__(self, host: str, caller_id: str, claimed_user: str, sample_rate: int,
-                 transaction_value_inr: float, target: Optional[dict] = None, verdict_schema: int = 2) -> None:
+                 transaction_value_inr: float, target: Optional[dict] = None, verdict_schema: int = 2,
+                 session_id: Optional[str] = None) -> None:
         self._ws_url = host.replace("http://", "ws://").replace("https://", "wss://") + "/v1/stream"
         self._schema = verdict_schema
         self._handshake: Dict[str, Any] = {
-            "session_id": "sdk-stream" if verdict_schema == 1 else f"sdk-{uuid.uuid4().hex[:12]}",
+            "session_id": session_id or ("sdk-stream" if verdict_schema == 1 else f"sdk-{uuid.uuid4().hex[:12]}"),
             "caller_id": caller_id,
             "claimed_identity": claimed_user if verdict_schema == 1 else "",
             "sample_rate": sample_rate,
@@ -369,6 +377,7 @@ class StreamClient:
         self.session_id: Optional[str] = None
         self.epoch = 1
         self.ack: Optional[dict] = None
+        self.latch: Optional[dict] = None  # latch state from the ack (v2 servers)
         self.closed_reason: Optional[str] = None
         self.last_control: Optional[dict] = None
 
@@ -396,6 +405,7 @@ class StreamClient:
         self.session_id = ack.get("session_id")
         self.negotiated_schema = 2 if ack.get("verdict_schema") == 2 else 1
         self.epoch = int(ack.get("epoch", 1))
+        self.latch = ack.get("latch") if isinstance(ack.get("latch"), dict) else None
 
     def __exit__(self, *exc) -> None:
         if self._ws is not None:

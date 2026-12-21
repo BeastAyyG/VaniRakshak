@@ -101,6 +101,7 @@ class CallSession:
         audit: Optional[AuditLog] = None,
         challenge_cfg: Optional[ChallengeConfig] = None,
         challenge_transcriber: Optional[ChallengeTranscriber] = None,
+        latch_registry: Optional[v2.LatchRegistry] = None,
     ) -> None:
         self.session_id = session_id
         self.context = context
@@ -153,6 +154,17 @@ class CallSession:
         self._seq = 0
         self._latch_reason: Optional[str] = None
         self._latch_since_seq: Optional[int] = None
+        self._latch_restored = False
+        self._latch_registry = latch_registry
+        if latch_registry is not None:
+            prior = latch_registry.get(session_id)
+            if prior is not None:
+                # Same call, new connection: the interlock set earlier still
+                # holds until fresh evidence AND an authoritative resolution.
+                self._blocked = True
+                self._latch_reason = prior["reason"]
+                self._latch_since_seq = prior["since_seq"]
+                self._latch_restored = True
         self._last_env: Optional[dict] = None
         self.gate = v2.EventGate(peer_id=(context.target.peer_id if context.target else None), epoch=self._epoch)
 
@@ -191,7 +203,8 @@ class CallSession:
             policy = dict(self._last_env["policy"])
         else:
             policy = v2.idle_policy(latched=self._blocked, latch_reason=self._latch_reason,
-                                    latch_since_seq=self._latch_since_seq)
+                                    latch_since_seq=self._latch_since_seq,
+                                    latch_restored=self._latch_restored)
         return {
             "type": "policy_state",
             "schema_version": v2.SCHEMA_VERSION,
@@ -200,6 +213,7 @@ class CallSession:
             "epoch": self._epoch,
             "last_seq": self._seq,
             "fresh_window_required": self._last_env is None,
+            "latch_restored": self._latch_restored and self._blocked,
             "policy": policy,
         }
 
@@ -309,6 +323,8 @@ class CallSession:
             if not self._blocked:
                 self._latch_reason = decision.override or "tier_block"
                 self._latch_since_seq = self._seq + 1
+                if self._latch_registry is not None:
+                    self._latch_registry.set_if_absent(self.session_id, self._latch_reason, self._latch_since_seq)
             self._blocked = True
 
         env = self._build_envelope(window, wr, decision)
@@ -380,6 +396,7 @@ class CallSession:
             legacy_tier=decision.tier, risk_score=decision.risk, override=decision.override,
             acoustic_status=acoustic["status"], latched=self._blocked, latch_reason=self._latch_reason,
             latch_since_seq=self._latch_since_seq, interlock_active=self._blocked,
+            latch_restored=self._latch_restored,
             challenge_open=self._active_challenge is not None,
             acoustic_score=acoustic["score"], acoustic_challenge_at=v2.acoustic_challenge_at_from_env(),
         )

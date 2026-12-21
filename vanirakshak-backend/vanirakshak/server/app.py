@@ -58,6 +58,9 @@ app = FastAPI(
 # module-level singletons for the demo. In production these would be
 # replaced with a proper dependency-injected pool keyed by tenant.
 SESSIONS: Dict[str, CallSession] = {}
+# BLOCK latches of schema-2 calls, keyed by session_id; survives socket close so a
+# reconnect with the same session_id cannot escape the interlock (docs/PROTOCOL.md 10.6).
+LATCHES = v2.LatchRegistry()
 # Durable audit chain: VR_AUDIT_PATH (default data/audit_log.jsonl, gitignored)
 # persists every event as JSONL and reloads it on restart. Empty path =
 # in-memory ring only.
@@ -1131,7 +1134,8 @@ async def stream_endpoint(ws: WebSocket) -> None:
         except (TypeError, ValueError, OverflowError):
             await _reject(v2.HandshakeError("invalid_handshake", "", "handshake field has the wrong type or range"))
             return
-    sess = CallSession(sid, ctx, audit=AUDIT, pipeline=PIPELINE)
+    sess = CallSession(sid, ctx, audit=AUDIT, pipeline=PIPELINE,
+                       latch_registry=LATCHES if hs2 is not None else None)
     sess.set_sample_rate(sr)
     SESSIONS[sid] = sess
 
@@ -1142,9 +1146,16 @@ async def stream_endpoint(ws: WebSocket) -> None:
     # it carries no tier/risk_score so verdict parsers skip it by shape.
     ack: dict = {"type": "session_ack", "session_id": sid, "sample_rate": sr}
     if hs2 is not None:
+        state = sess.policy_state()
         ack.update({"verdict_schema": 2, "contract_revision": v2.CONTRACT_REVISION, "epoch": sess.epoch,
                     "required_sample_rate": v2.REQUIRED_SAMPLE_RATE, "target": hs2.target.to_dict(),
-                    "provisional": v2.PROVISIONAL})
+                    "provisional": v2.PROVISIONAL,
+                    # An interlock set earlier in this call (same session_id) survives reconnect.
+                    "latch": {"active": bool(state["policy"]["latch"]["active"]),
+                              "restored": bool(state["latch_restored"]),
+                              "reason": state["policy"]["latch"]["reason"],
+                              "since_seq": state["policy"]["latch"]["since_seq"]},
+                    "fresh_window_required": state["fresh_window_required"], "policy": state["policy"]})
     await ws.send_json(ack)
 
     try:

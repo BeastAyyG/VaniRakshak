@@ -377,7 +377,8 @@ def build_policy(*, legacy_tier: str, risk_score: float, override: Optional[str]
                  latched: bool, latch_reason: Optional[str], latch_since_seq: Optional[int],
                  interlock_active: bool, challenge_open: bool,
                  acoustic_score: Optional[float] = None,
-                 acoustic_challenge_at: Optional[float] = None) -> dict:
+                 acoustic_challenge_at: Optional[float] = None,
+                 latch_restored: bool = False) -> dict:
     """Server action. No acoustic or identity number is thresholded here: the
     action comes from the legacy fused tier (provisional) plus three rules:
 
@@ -402,6 +403,8 @@ def build_policy(*, legacy_tier: str, risk_score: float, override: Optional[str]
         reasons.append(_OVERRIDE_REASON.get(override, override))
     if latched:
         reasons.append("latched_block")
+        if latch_restored:
+            reasons.append("latch_restored")
     if not inputs_ok:
         reasons.append("invalid_policy_input")
     if floor_hit:
@@ -435,13 +438,55 @@ def acoustic_challenge_at_from_env() -> Optional[float]:
     return v if v is not None and math.isfinite(v) else None
 
 
-def idle_policy(*, latched: bool, latch_reason: Optional[str], latch_since_seq: Optional[int]) -> dict:
+def idle_policy(*, latched: bool, latch_reason: Optional[str], latch_since_seq: Optional[int],
+                latch_restored: bool = False) -> dict:
     """Policy when no current evidence exists (before first window, after a
     reset). Never ALLOW; a latch still holds."""
     return build_policy(legacy_tier="UNASSESSED", risk_score=0.0, override=None, acoustic_status="unavailable",
                         latched=latched, latch_reason=latch_reason, latch_since_seq=latch_since_seq,
-                        interlock_active=latched, challenge_open=False) | {"reasons": ["no_current_evidence"] +
-                                                                           (["latched_block"] if latched else [])}
+                        interlock_active=latched, challenge_open=False, latch_restored=latch_restored) | {
+        "reasons": ["no_current_evidence"] + (["latched_block"] if latched else []) +
+                   (["latch_restored"] if (latched and latch_restored) else [])}
+
+
+# --------------------------------------------------------------------------
+# Latch registry (reconnect must not release an interlock)
+# --------------------------------------------------------------------------
+
+class LatchRegistry:
+    """Server-side memory of active BLOCK latches, keyed by ``session_id``.
+
+    For schema-2 sessions ``session_id`` identifies the call across
+    reconnects (it is unique among live sessions, and clients must reuse it
+    for the whole call). A latch written here survives socket close, so a
+    reconnect cannot escape the interlock. Nothing here clears a latch: there
+    is no authoritative-resolution channel in this revision. In memory only: a
+    server restart forgets it. Bounded; when full the oldest entry is dropped.
+    """
+
+    def __init__(self, max_entries: int = 10_000) -> None:
+        import threading
+        from collections import OrderedDict
+        self._lock = threading.Lock()
+        self._items: "OrderedDict[str, dict]" = OrderedDict()
+        self.max_entries = max_entries
+
+    def get(self, session_id: str) -> Optional[dict]:
+        with self._lock:
+            rec = self._items.get(session_id)
+            return dict(rec) if rec is not None else None
+
+    def set_if_absent(self, session_id: str, reason: Optional[str], since_seq: Optional[int]) -> None:
+        with self._lock:
+            if session_id in self._items:
+                return
+            self._items[session_id] = {"reason": reason, "since_seq": since_seq}
+            while len(self._items) > self.max_entries:
+                self._items.popitem(last=False)
+
+    def __len__(self) -> int:
+        with self._lock:
+            return len(self._items)
 
 
 # --------------------------------------------------------------------------

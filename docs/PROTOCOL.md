@@ -535,8 +535,8 @@ receives one skips it by shape; it can never read it as ALLOW.
 * `sample_rate` is required and must be the integer `16000` (mono int16 PCM).
   Missing, non-integer, boolean or other rates are rejected; the client
   resamples. (v1 still accepts any integer from 1 to 192000, as before; zero, negative, out-of-range, non-numeric and boolean values now close `1007`.)
-* `session_id` must match `[A-Za-z0-9._:-]{1,64}` and must not be live
-  (`session_id_in_use`). v1 still lets a duplicate id replace a live session.
+* `session_id` identifies the call and must match `[A-Za-z0-9._:-]{1,64}`; it must not be live
+  (`session_id_in_use`) but is meant to be reused across reconnects (section 10.6). v1 still lets a duplicate id replace a live session.
 * Numeric fields must be finite and in range (`prior_fraud_score` in 0..1,
   `transaction_value_inr` >= 0); strings are length-bounded.
 
@@ -634,11 +634,30 @@ scored.
   `malformed`, `nonfinite`, `duplicate`, `late` (epoch below current),
   `out_of_range` (epoch above current), `wrong_peer`, `flood`. A rejected
   event never establishes, refreshes or clears a verdict. (A06)
-* **Reconnect is a new session** (section 6): a new handshake, a new `epoch`
-  of 1, and the previous latch is gone with the old session. A client that
-  reconnects must treat the call as `UNASSESSED` until a fresh verdict arrives,
-  and a client must not reuse a verdict from before a mute, gap, packet loss,
-  stream replacement, reconnect or call end. (A10)
+* **Reconnect is a new connection of the same call.** It needs a new handshake and
+  starts at `epoch` 1 with `fresh_window_required` true; evidence from before the
+  disconnect is gone and the client must treat the call as `UNASSESSED` until a
+  fresh verdict arrives. A client must not reuse a verdict from before a mute, gap,
+  packet loss, stream replacement, reconnect or call end. (A10)
+* **An active BLOCK latch survives reconnect (F5).** For v2 sessions `session_id`
+  is the call identity. The server records the latch under `session_id` when it
+  is set and keeps it after the socket closes (including `call_end`). A later v2
+  handshake with the same `session_id` starts latched: the `session_ack` carries
+  `latch` (`active`, `restored`, `reason`, `since_seq` from the earlier
+  connection), `policy` (action `BLOCK`, reasons include `latch_restored`) and
+  `fresh_window_required`. `policy_state` and `evidence_reset_ack` carry
+  `latch_restored`. Verdicts after fresh valid audio stay `BLOCK` with
+  `policy.latch.active` true and `authorizes` false, whatever the window says;
+  `evidence_reset` never clears it. A different `session_id` inherits nothing.
+  The envelope fields are unchanged (`latch_restored` is only a reason string).
+  **Client rule:** reuse the same `session_id` for every reconnect within one
+  call and generate a new one only for a new call. A client that rotates the id on
+  reconnect gets an unlatched session and defeats the interlock, so a rotated id
+  must be treated as a new call, never as a continuation.
+  Limits: the registry is in memory (a server restart forgets it), bounded to
+  10 000 calls (oldest dropped first), v1 sessions neither write nor read it (v1
+  clients share ids such as `sdk-stream`), and there is still no authoritative
+  resolution channel to release a latch.
 
 The server cannot observe client-side mute or gaps; clients must send
 `evidence_reset`. Detecting dropped or substituted media on the server is
