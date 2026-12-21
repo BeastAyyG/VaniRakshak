@@ -1,4 +1,4 @@
-﻿"""Each validator rule is shown failing on a bad fixture; the good fixture passes."""
+"""Each validator rule is shown failing on a bad fixture; the good fixture passes."""
 import copy
 import hashlib
 import json
@@ -60,6 +60,17 @@ def mutate(good, fn):
 
 def test_speaker_overlap(good):
     assert "SPEAKER_OVERLAP" in codes(mutate(good, lambda r: r[0].update(speaker_id="x", speaker_group_id=r[-1]["speaker_group_id"])))
+
+
+def test_speaker_id_only_overlap(good):
+    # speaker_group_id stays distinct; only speaker_id crosses splits
+    other = next(r for r in good if r["split"] == "lock")["speaker_id"]
+    assert "SPEAKER_OVERLAP" in codes(mutate(good, lambda r: r[0].update(speaker_id=other)))
+
+
+def test_speaker_group_id_only_overlap(good):
+    other = next(r for r in good if r["split"] == "lock")["speaker_group_id"]
+    assert "SPEAKER_OVERLAP" in codes(mutate(good, lambda r: r[0].update(speaker_group_id=other)))
 
 
 def test_target_overlap(good):

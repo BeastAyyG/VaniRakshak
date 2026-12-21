@@ -79,7 +79,7 @@ def check_rows(rows: list[dict]) -> list[Issue]:
             bad.append(Issue("WRONG_TOO_SHORT_EXCLUSION", f"{who}: {n} samples is long enough"))
 
     # Disjointness across splits (PR #40 grouping rule).
-    for code, col in (("SPEAKER_OVERLAP", "speaker_group_id"), ("GROUP_OVERLAP", "group_id"),
+    for code, col in (("SPEAKER_OVERLAP", "speaker_id"), ("SPEAKER_OVERLAP", "speaker_group_id"), ("GROUP_OVERLAP", "group_id"),
                       ("TARGET_OVERLAP", "target_group_id")):
         where = defaultdict(set)
         for r in rows:
