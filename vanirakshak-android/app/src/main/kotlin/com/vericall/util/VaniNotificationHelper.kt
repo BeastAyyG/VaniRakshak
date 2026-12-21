@@ -42,7 +42,11 @@ object VaniNotificationHelper {
     const val EXTRA_CALLER_ENROLLED = "vani.caller.enrolled"
 
     private const val TAG_ALERT = "vani_alert"
-    private const val TAG_LIVE = "vani_live"
+    /**
+     * The live notification IS the foreground-service notification: same id and a null tag,
+     * so a verdict replaces it in place and the call never shows two app notifications.
+     */
+    private val TAG_LIVE: String? = null
     private const val TAG_DEMO = "vani_demo"
 
     // ------------------------------------------------------------------ channels
@@ -335,7 +339,7 @@ object VaniNotificationHelper {
 
     private fun notifySafe(
         context: Context,
-        tag: String,
+        tag: String?,
         id: Int,
         notification: Notification
     ): Boolean = try {

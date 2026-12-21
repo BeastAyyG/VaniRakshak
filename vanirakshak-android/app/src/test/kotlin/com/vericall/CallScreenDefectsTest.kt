@@ -1,5 +1,7 @@
 package com.vericall
 
+import android.app.NotificationManager
+import android.content.Context
 import android.os.Looper
 import androidx.test.core.app.ApplicationProvider
 import com.vericall.audio.VaniStreamingClient
@@ -7,7 +9,9 @@ import com.vericall.presentation.EvidenceMapper
 import com.vericall.presentation.EvidenceTracker
 import com.vericall.presentation.GuardScreenText
 import com.vericall.service.GuardStartGate
+import com.vericall.model.RiskLevel
 import com.vericall.util.VaniCallRouter
+import com.vericall.util.VaniNotificationHelper
 import com.vericall.util.VaniRiskBus
 import com.vericall.util.VaniRiskBus.Link
 import com.vericall.voip.AudioOrigin
@@ -117,4 +121,27 @@ class CallScreenDefectsTest {
         t.onCallActive(false)
         assertEquals("COLLECTING", t.onCallActive(true).stateWord)
     }
-}
+
+    // 3b. One app notification per call: the verdict replaces the foreground-service one in place.
+    @Test
+    fun oneAppNotificationAcrossListeningBlockAndEnd() {
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        val nm = ctx.getSystemService(NotificationManager::class.java)
+        fun live() = nm.activeNotifications.filter { it.id == VaniNotificationHelper.ID_LIVE }
+
+        // What startForeground posts: same id, null tag.
+        nm.notify(VaniNotificationHelper.ID_LIVE, VaniNotificationHelper.buildAnalyzingNotification(ctx, "Aarav", "9876543210", true))
+        assertEquals(1, live().size)
+
+        val block = VaniRiskBus.Snapshot(
+            90, 90, 10, RiskLevel.DANGER, "x", tier = "BLOCK", serverDriven = true, interlockActive = true
+        )
+        VaniNotificationHelper.showLiveRiskNotification(ctx, "Aarav", "9876543210", block, true)
+        VaniNotificationHelper.showLiveRiskNotification(ctx, "Aarav", "9876543210", block, true)
+        assertEquals("verdict must update the service notification, not add one", 1, live().size)
+        assertEquals(null, live().single().tag)
+        assertTrue(live().single().notification.extras.getString("android.title")!!.contains("BLOCK"))
+
+        VaniNotificationHelper.cancelLive(ctx)
+        assertEquals(0, live().size)
+    }}
