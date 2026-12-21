@@ -1,0 +1,14 @@
+# Isolated dependency specification for the Mamba-2 candidate (issue #34).
+# Install ONLY in a separate environment, never into the production or shared ML env.
+# Immutable upstream pins retrieved 2026-12-21. Structurally complete, but platform/CUDA
+# compatibility and real kernel execution are UNTESTED. Nothing here was installed or run.
+#
+# mamba-ssm v2.3.2.post1 https://github.com/state-spaces/mamba/releases/tag/v2.3.2.post1
+mamba-ssm @ git+https://github.com/state-spaces/mamba.git@a14b1dff0454a3bc27d9eb31355dc01e4b2490ec
+# causal-conv1d v1.7.0 https://github.com/Dao-AILab/causal-conv1d/releases/tag/v1.7.0
+causal-conv1d @ git+https://github.com/Dao-AILab/causal-conv1d.git@cd81f0413cad2fc1e6f17e785ac39f59aae690cd
+#
+# Still to be fixed on the target, not guessed here:
+#   torch==<CUDA build matching the target driver and GPU architecture>
+#   triton==<version required by the pinned mamba-ssm for that torch build>
+#   numpy<2.0.0   # ml/requirements.txt contract
