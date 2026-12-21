@@ -2,6 +2,7 @@
 
 import React, { useEffect, useRef, useState } from "react";
 import { Play, Pause, RotateCcw, Volume2, Flag, Info } from "lucide-react";
+import { viewOfWindow, type BatchSummary } from "../lib/verdict";
 
 export interface WindowResult {
   window_index: number;
@@ -27,8 +28,8 @@ interface WaveformEvidenceTimelineProps {
   durationSec: number;
   windows: WindowResult[];
   detectedBoundaryTimestamps?: number[];
-  verdict?: string;
-  overallRiskScore?: number;
+  /** Per-window acoustic status from the server batch summary, if any. */
+  summary?: BatchSummary | null;
 }
 
 export default function WaveformEvidenceTimeline({
@@ -37,6 +38,7 @@ export default function WaveformEvidenceTimeline({
   durationSec,
   windows,
   detectedBoundaryTimestamps = [],
+  summary = null,
 }: WaveformEvidenceTimelineProps) {
   const [isPlaying, setIsPlaying] = useState(false);
   const [currentTime, setCurrentTime] = useState(0);
@@ -198,24 +200,9 @@ export default function WaveformEvidenceTimeline({
       const barTime = (i / barCount) * totalDuration;
       const x = i * (barWidth + 1.5);
 
-      const win = windows.find((w) => barTime >= w.start_sec && barTime < w.end_sec);
-      
-      let fillColor = "#10b981"; // emerald (bona fide)
-      if (win) {
-        const anomaly = win.acoustic_anomaly_score || 0;
-        const flatness = win.high_band_flatness || 0;
-        const sim = win.speaker_cosine_sim;
-
-        if (sim !== null && sim !== undefined && sim < 0.55) {
-          fillColor = "#a855f7"; // purple (impostor)
-        } else if (flatness >= 0.55 || anomaly >= 0.60) {
-          fillColor = "#f43f5e"; // rose (synthetic clone)
-        } else if (win.vocoder_boundary_score && win.vocoder_boundary_score >= 0.25) {
-          fillColor = "#f5a623"; // amber (spliced boundary)
-        } else if (anomaly > 0.40) {
-          fillColor = "#f5a623";
-        }
-      }
+      // Bars are neutral: no window is coloured as authentic, clone, splice or
+      // impostor, because none of those can be derived from legacy numbers.
+      const fillColor = "#a1a1a1";
 
       // Real decoded peaks when available; synthetic sine fallback only
       // while decoding or when the source can't be fetched/decoded.
@@ -223,9 +210,8 @@ export default function WaveformEvidenceTimeline({
       if (activePeaks) {
         amp = Math.max(0.03, Math.min(1, activePeaks[i] ?? 0));
       } else {
-        const baseAmp = Math.sin((i / barCount) * Math.PI * 4) * 0.3 + 0.5;
-        const noise = (Math.sin(i * 12.3) * 0.5 + 0.5) * 0.4;
-        amp = Math.max(0.12, Math.min(0.92, baseAmp + noise));
+        // Audio not decoded: draw a flat placeholder line, not a fake waveform.
+        amp = 0.04;
       }
       const barH = Math.max(1.5, amp * (height * 0.72));
       const y = (height - barH) / 2;
@@ -238,7 +224,7 @@ export default function WaveformEvidenceTimeline({
     // Draw phase boundary pins if detected
     detectedBoundaryTimestamps.forEach((ts) => {
       const pinX = (ts / totalDuration) * width;
-      ctx.strokeStyle = "#f5a623";
+      ctx.strokeStyle = "#a1a1a1";
       ctx.lineWidth = 1.5;
       ctx.setLineDash([3, 2]);
       ctx.beginPath();
@@ -247,7 +233,7 @@ export default function WaveformEvidenceTimeline({
       ctx.stroke();
       ctx.setLineDash([]);
 
-      ctx.fillStyle = "#f5a623";
+      ctx.fillStyle = "#a1a1a1";
       ctx.beginPath();
       ctx.arc(pinX, 8, 3.5, 0, Math.PI * 2);
       ctx.fill();
@@ -285,10 +271,10 @@ export default function WaveformEvidenceTimeline({
             SEGMENT-LEVEL TIMELINE
           </span>
           <h3 className="mt-1 text-lg font-semibold tracking-[-0.6px] text-white">
-            Forensic waveform and splice intervals.
+            Waveform and per-window diagnostics.
           </h3>
           <p className="mt-0.5 text-xs text-[#888888]">
-            2.0-second sliding windows with 0.5-second stride evaluated against target speaker anchor.
+            Per-window numbers are diagnostics. They are not labelled authentic, clone, splice or impostor.
           </p>
         </div>
 
@@ -337,29 +323,15 @@ export default function WaveformEvidenceTimeline({
 
         {/* Legend */}
         <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 border-t border-white/[0.06] pt-2 text-[10.5px] font-mono text-[#888888]">
-          <div className="flex items-center gap-3.5">
-            <div className="flex items-center gap-1.5">
-              <span className="h-2 w-2 rounded-full bg-emerald-400" />
-              <span>Authentic (&lt;35%)</span>
-            </div>
-            <div className="flex items-center gap-1.5">
-              <span className="h-2 w-2 rounded-full bg-amber-400" />
-              <span>Suspicious (35–70%)</span>
-            </div>
-            <div className="flex items-center gap-1.5">
-              <span className="h-2 w-2 rounded-full bg-rose-500" />
-              <span>Clone (&ge;70%)</span>
-            </div>
-            <div className="flex items-center gap-1.5">
-              <span className="h-2 w-2 rounded-full bg-purple-400" />
-              <span>Impostor</span>
-            </div>
+          <div className="flex items-center gap-1.5">
+            <span className="h-2 w-2 rounded-full bg-[#a1a1a1]" />
+            <span>Neutral: bar colour carries no verdict</span>
           </div>
 
           {detectedBoundaryTimestamps.length > 0 && (
-            <div className="flex items-center gap-1 text-amber-400">
+            <div className="flex items-center gap-1 text-[#a1a1a1]">
               <Flag className="h-3 w-3" />
-              <span>{detectedBoundaryTimestamps.length} phase jump detected: {detectedBoundaryTimestamps.map(t => `${t}s`).join(", ")}</span>
+              <span>{detectedBoundaryTimestamps.length} phase-jump candidate(s), not a splice finding: {detectedBoundaryTimestamps.map(t => `${t}s`).join(", ")}</span>
             </div>
           )}
         </div>
@@ -375,27 +347,13 @@ export default function WaveformEvidenceTimeline({
         </div>
 
         <div className="flex gap-2 overflow-x-auto pb-2 scrollbar-thin">
-          {windows.map((w) => {
+          {windows.map((w, wi) => {
             const isWindowActive = activeWindowIndex === w.window_index;
             const isWindowSelected = selectedWindow?.window_index === w.window_index;
-
-            const isImpostor = w.speaker_cosine_sim !== null && w.speaker_cosine_sim !== undefined && w.speaker_cosine_sim < 0.55;
-            const isClone = (w.high_band_flatness || 0) >= 0.55 || (w.acoustic_anomaly_score || 0) >= 0.60;
-            const isSpliced = w.vocoder_boundary_score && w.vocoder_boundary_score >= 0.25;
-
-            let cardBorder = "border-emerald-500/20 bg-[#101713] text-emerald-300";
-            let statusBadge = "BONA FIDE";
-
-            if (isImpostor) {
-              cardBorder = "border-purple-500/20 bg-[#16101c] text-purple-300";
-              statusBadge = "IMPOSTOR";
-            } else if (isClone) {
-              cardBorder = "border-rose-500/20 bg-[#1a1012] text-rose-300";
-              statusBadge = "CLONE";
-            } else if (isSpliced) {
-              cardBorder = "border-amber-500/20 bg-[#1a140f] text-amber-300";
-              statusBadge = "SPLICE";
-            }
+            const wv = viewOfWindow(w, wi, windows.length, summary);
+            const cardBorder = wv.simulated
+              ? "border-amber-500/30 bg-[#1a140f] text-amber-300"
+              : "border-white/[0.1] bg-[#121212] text-[#cccccc]";
 
             return (
               <div
@@ -410,7 +368,7 @@ export default function WaveformEvidenceTimeline({
               >
                 <div className="flex items-center justify-between text-[10px] font-mono">
                   <span className="text-[#a1a1a1]">W#{w.window_index}</span>
-                  <span className="rounded px-1.5 py-0.2 bg-black/60 text-[9px] font-medium">{statusBadge}</span>
+                  <span className="rounded px-1.5 py-0.2 bg-black/60 text-[9px] font-medium">{wv.badge}</span>
                 </div>
 
                 <div className="mt-1 font-mono text-[11px] font-medium text-white">
@@ -418,22 +376,12 @@ export default function WaveformEvidenceTimeline({
                 </div>
 
                 <div className="mt-2 space-y-0.5 text-[9.5px] font-mono text-[#888888]">
-                  <div className="flex justify-between">
-                    <span>Anomaly:</span>
-                    <span className="text-white font-medium">{(w.acoustic_anomaly_score || 0).toFixed(3)}</span>
-                  </div>
-                  <div className="flex justify-between">
-                    <span>ASV:</span>
-                    <span className="text-white font-medium">
-                      {w.speaker_cosine_sim !== null && w.speaker_cosine_sim !== undefined
-                        ? w.speaker_cosine_sim.toFixed(2)
-                        : "N/A"}
-                    </span>
-                  </div>
-                  <div className="flex justify-between">
-                    <span>Flatness:</span>
-                    <span className="text-white font-medium">{(w.high_band_flatness || 0).toFixed(3)}</span>
-                  </div>
+                  {wv.rows.map((r) => (
+                    <div key={r.label} className="flex justify-between gap-1">
+                      <span>{r.label}:</span>
+                      <span className="text-white font-medium">{r.value}</span>
+                    </div>
+                  ))}
                 </div>
               </div>
             );
@@ -461,14 +409,14 @@ export default function WaveformEvidenceTimeline({
 
           <div className="grid gap-2.5 grid-cols-2 sm:grid-cols-4 text-xs font-mono">
             <div className="rounded bg-[#171717] p-2.5 border border-white/[0.04]">
-              <div className="text-[10px] text-[#888888] uppercase">WAVLM ANOMALY</div>
+              <div className="text-[10px] text-[#888888] uppercase">LEGACY FUSED (NOT ACOUSTIC)</div>
               <div className="text-sm font-semibold text-white mt-1">
                 {(selectedWindow.acoustic_anomaly_score || 0).toFixed(4)}
               </div>
             </div>
 
             <div className="rounded bg-[#171717] p-2.5 border border-white/[0.04]">
-              <div className="text-[10px] text-[#888888] uppercase">ECAPA ASV COSINE</div>
+              <div className="text-[10px] text-[#888888] uppercase">SPEAKER SIMILARITY</div>
               <div className="text-sm font-semibold text-white mt-1">
                 {selectedWindow.speaker_cosine_sim !== null && selectedWindow.speaker_cosine_sim !== undefined
                   ? selectedWindow.speaker_cosine_sim.toFixed(4)
