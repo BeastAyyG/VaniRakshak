@@ -33,6 +33,16 @@ import torch
 from tqdm import tqdm
 from transformers import AutoFeatureExtractor, WavLMModel
 
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
+from ml.paired_eval.features import (  # noqa: E402
+    legacy_cache_expected,
+    legacy_cache_reusable,
+    legacy_cache_write_sidecar,
+)
+
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(message)s",
@@ -150,7 +160,12 @@ def extract_manifest_features(
                 utt_name = audio_path.stem
                 sub_dir = features_dir / (utt_name[:4] if len(utt_name) >= 4 else "misc")
                 save_path = sub_dir / f"{utt_name}.npy"
-                if save_path.is_file() and save_path.stat().st_size > 0:
+                # Reuse only a tensor whose sidecar records the same model, layer,
+                # crop mode and full source path. A bare stem match used to accept
+                # stale layers, another model, or a different file with the same name.
+                expected_meta = legacy_cache_expected(
+                    model_id, layer_index, eval_mode, str(audio_path.resolve()))
+                if legacy_cache_reusable(save_path, expected_meta):
                     label = row[1]
                     attack_id = row[2] if len(row) > 2 else "-"
                     writer.writerow([str(save_path.resolve()), label, attack_id])
@@ -192,6 +207,8 @@ def extract_manifest_features(
                     sub_dir.mkdir(parents=True, exist_ok=True)
                     save_path = sub_dir / f"{utt_name}.npy"
                     np.save(save_path, feat)
+                    legacy_cache_write_sidecar(save_path, legacy_cache_expected(
+                        model_id, layer_index, eval_mode, str(Path(r[0]).resolve())))
 
                     label = r[1]
                     attack_id = r[2] if len(r) > 2 else "-"

@@ -35,6 +35,8 @@ from benchmarks.compute_mindcf import (
     evaluate_system,
 )
 from ml.aasist_model import AASISTLHead, AttentiveMerging
+from ml.paired_eval.audio_guard import AudioLoadError
+from ml.paired_eval.registry import build_aasist_from_legacy
 
 logging.basicConfig(
     level=logging.INFO,
@@ -110,11 +112,13 @@ def evaluate_checkpoint_on_features(
     logger.info("Loading checkpoint from %s onto %s", checkpoint_path, dev)
 
     ckpt = torch.load(str(checkpoint_path), map_location="cpu")
-    state_dict = ckpt["state_dict"]
-
-    in_dim = 768 if ckpt.get("frontend") == "microsoft/wavlm-base-plus" else 1024
-    model = AASISTLHead(in_dim=in_dim)
-    model.load_state_dict(state_dict, strict=False)
+    # Build the head the checkpoint declares and load it strictly. The old
+    # AASISTLHead(in_dim=...) + strict=False silently dropped merge weights.
+    model = build_aasist_from_legacy(ckpt)
+    if model.merge is not None:
+        raise ValueError(
+            "this checkpoint merges 12 hidden states; pre-extracted single-layer feature "
+            "tensors cannot feed it. Use evaluate_checkpoint_on_audio")
     model.to(dev)
     model.eval()
 
@@ -189,35 +193,32 @@ def evaluate_checkpoint_on_audio(
     logger.info("Loading checkpoint from %s onto %s", checkpoint_path, dev)
 
     ckpt = torch.load(str(checkpoint_path), map_location="cpu")
-    state_dict = ckpt["state_dict"]
 
     layer_index_arg = layer_index
     if layer_index is None:
         layer_index = int(ckpt.get("layer_index", ckpt.get("layer", -1)))
     logger.info("Using WavLM layer index: %d", layer_index)
 
-    # Goal 2: a checkpoint trained with --merge-layers or
-    # --merge-layer-list must be scored with the same layers it was
-    # trained on. An explicit --layer-index overrides the checkpoint and
-    # scores one layer, as before.
+    # Goal 2 + issue #32: build the head the checkpoint declares and load it
+    # strictly (build_aasist_from_legacy), then score it with the same hidden
+    # states it was trained on. A checkpoint trained with --merge-layers or
+    # --merge-layer-list is scored with its own layers; an explicit
+    # --layer-index selects one layer and cannot feed a merging head.
     from ml.train_cm import select_wavlm_features
 
-    merge_layer_list = ckpt.get("merge_layer_list") if layer_index_arg is None else None
-    if layer_index_arg is None and merge_layer_list:
-        merge_layers = len(merge_layer_list)
-    elif layer_index_arg is None:
-        merge_layers = ckpt.get("merge_layers") or None
-    else:
-        merge_layers = None
+    model = build_aasist_from_legacy(ckpt).to(dev)
+    merge_layer_list = ckpt.get("merge_layer_list") or None
+    merge_layers = model.merge_layers
+    if layer_index_arg is not None and merge_layers:
+        raise ValueError(
+            "--layer-index selects a single layer but this checkpoint merges "
+            f"{merge_layers} hidden states; drop --layer-index to score it")
     if merge_layer_list:
+        # select_wavlm_features accepts only one of the two merge options.
+        merge_layers = None
         logger.info("Using WavLM merge layer list: %s", merge_layer_list)
     elif merge_layers:
         logger.info("Using WavLM merge prefix of %d hidden states", merge_layers)
-
-    in_dim = 768 if ckpt.get("frontend") == "microsoft/wavlm-base-plus" else 1024
-    model = AASISTLHead(in_dim=in_dim, merge_layers=merge_layers).to(dev)
-    model.load_state_dict(state_dict, strict=False)
-    model.eval()
 
     logger.info("Loading WavLM feature extractor onto %s", dev)
     wavlm = WavLMModel.from_pretrained("microsoft/wavlm-base-plus")
@@ -254,8 +255,9 @@ def evaluate_checkpoint_on_audio(
             w = prepare_audio_window(x, sr=sr, target_duration=4.0, random_crop=False)
             return w, label, atk
         except Exception as e:
-            logger.warning("Error loading %s: %s; zeroing", p, e)
-            return np.zeros(64000, dtype=np.float32), label, atk
+            # A failed load must stop the evaluation. A zero window with a real
+            # label would be scored as if it were silence.
+            raise AudioLoadError(f"cannot load {p}: {type(e).__name__}: {e}") from e
 
     bonafide_scores: List[float] = []
     spoof_scores: List[float] = []

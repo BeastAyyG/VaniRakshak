@@ -56,6 +56,7 @@ from ml.augment import CodecTelephonyAugmenter, prepare_audio_window
 from ml.calibration import calibration_block
 from ml.layer_pooling import hidden_state_indices, parse_merge_layer_list, resolve_merge_config
 from ml.neural_codecs import NEURAL_CODECS, NeuralCodecAugmenter
+from ml.paired_eval.audio_guard import AudioLoadError, LoadFailureTracker
 from ml.rawboost import RawBoostAugmenter
 from ml.real_codecs import REAL_CODECS, RealCodecAugmenter
 from vanirakshak.detectors.cm_aasist import _validate_checkpoint
@@ -143,8 +144,14 @@ class FastAudioAugmentLoader:
         seed: int = 42,
         real_codec: Optional["RealCodecAugmenter"] = None,
         extra_raw_augmenters: Optional[Sequence] = None,
+        max_load_failures: int = 0,
     ) -> None:
         self.samples = dataset.samples
+        # A failed load is never turned into a labelled zero window (issue #32).
+        # With max_load_failures=0 the first failure aborts the run; a positive
+        # budget drops the failed item from its batch and counts it.
+        self.load_tracker = LoadFailureTracker(max_failures=max_load_failures)
+        self._tracker_lock = threading.Lock()
         # docs/16: a real codec round trip on the RAW utterance, before
         # prepare_audio_window normalises it. None = off.
         self.real_codec = real_codec
@@ -175,7 +182,7 @@ class FastAudioAugmentLoader:
 
     def _load_and_augment(
         self, task: Tuple[Tuple[str, int, str], int, int]
-    ) -> Tuple[np.ndarray, int]:
+    ) -> Optional[Tuple[np.ndarray, int]]:
         item, index, epoch = task
         path, label, _ = item
         # Seeded on (seed, epoch, sample index) -- independent of thread
@@ -198,10 +205,14 @@ class FastAudioAugmentLoader:
                 audio, sr=sr, target_duration=4.0, random_crop=True, rng=rng
             )
             w_aug = self.augmenter(w, rng=rng)
-            return w_aug, label
         except Exception as e:
-            logger.warning("Error loading %s: %s; using zero window", path, e)
-            return np.zeros(64000, dtype=np.float32), label
+            logger.error("Error loading %s: %s; dropping the item", path, e)
+            with self._tracker_lock:
+                self.load_tracker.failed(path, e)  # raises AudioLoadError past the budget
+            return None
+        with self._tracker_lock:
+            self.load_tracker.ok()
+        return w_aug, label
 
     def __iter__(self):
         epoch = self._epoch
@@ -230,22 +241,34 @@ class FastAudioAugmentLoader:
                     batch_idx = indices[start : start + self.batch_size]
                     batch_items = [(self.samples[i], int(i), epoch) for i in batch_idx]
 
-                    processed = list(executor.map(self._load_and_augment, batch_items))
+                    processed = [p for p in executor.map(self._load_and_augment, batch_items)
+                                 if p is not None]
+                    if not processed:
+                        continue
                     audios = np.stack([p[0] for p in processed])
                     labels = np.array([p[1] for p in processed], dtype=np.int64)
 
                     audio_tensor = torch.from_numpy(audios).float()
                     label_tensor = torch.from_numpy(labels).long()
                     q.put((audio_tensor, label_tensor))
+
+        def guarded_producer():
+            try:
+                producer()
+            except BaseException as exc:  # surface loader errors instead of hanging the consumer
+                q.put(exc)
+                return
             q.put(sentinel)
 
-        t = threading.Thread(target=producer, daemon=True)
+        t = threading.Thread(target=guarded_producer, daemon=True)
         t.start()
 
         while True:
             item = q.get()
             if item is sentinel:
                 break
+            if isinstance(item, BaseException):
+                raise item
             yield item
 
 
@@ -473,8 +496,9 @@ class FastAudioDevLoader:
             w = prepare_audio_window(audio, sr=sr, target_duration=4.0, random_crop=False)
             return w, label, attack_id
         except Exception as e:
-            logger.warning("Error loading dev audio %s: %s; using zero window", path, e)
-            return np.zeros(64000, dtype=np.float32), label, attack_id
+            # Dev data selects checkpoints and calibrates thresholds: a failed
+            # load must stop the run, never become a labelled silent window.
+            raise AudioLoadError(f"cannot load dev audio {path}: {type(e).__name__}: {e}") from e
 
     def __iter__(self):
         n = len(self.samples)
@@ -496,15 +520,24 @@ class FastAudioDevLoader:
                     audio_tensor = torch.from_numpy(audios).float()
                     label_tensor = torch.from_numpy(labels).long()
                     q.put((audio_tensor, label_tensor, attacks))
+
+        def guarded_producer():
+            try:
+                producer()
+            except BaseException as exc:  # surface loader errors instead of hanging the consumer
+                q.put(exc)
+                return
             q.put(sentinel)
 
-        t = threading.Thread(target=producer, daemon=True)
+        t = threading.Thread(target=guarded_producer, daemon=True)
         t.start()
 
         while True:
             item = q.get()
             if item is sentinel:
                 break
+            if isinstance(item, BaseException):
+                raise item
             yield item
 
 
