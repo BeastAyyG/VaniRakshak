@@ -35,6 +35,8 @@ from benchmarks.compute_mindcf import (
     evaluate_system,
 )
 from ml.aasist_model import AASISTLHead, AttentiveMerging
+from ml.paired_eval.audio_guard import AudioLoadError
+from ml.paired_eval.registry import build_aasist_from_legacy
 
 logging.basicConfig(
     level=logging.INFO,
@@ -110,11 +112,13 @@ def evaluate_checkpoint_on_features(
     logger.info("Loading checkpoint from %s onto %s", checkpoint_path, dev)
 
     ckpt = torch.load(str(checkpoint_path), map_location="cpu")
-    state_dict = ckpt["state_dict"]
-
-    in_dim = 768 if ckpt.get("frontend") == "microsoft/wavlm-base-plus" else 1024
-    model = AASISTLHead(in_dim=in_dim)
-    model.load_state_dict(state_dict, strict=False)
+    # Build the head the checkpoint declares and load it strictly. The old
+    # AASISTLHead(in_dim=...) + strict=False silently dropped merge weights.
+    model = build_aasist_from_legacy(ckpt)
+    if model.merge is not None:
+        raise ValueError(
+            "this checkpoint merges 12 hidden states; pre-extracted single-layer feature "
+            "tensors cannot feed it. Use evaluate_checkpoint_on_audio")
     model.to(dev)
     model.eval()
 
@@ -189,16 +193,14 @@ def evaluate_checkpoint_on_audio(
     logger.info("Loading checkpoint from %s onto %s", checkpoint_path, dev)
 
     ckpt = torch.load(str(checkpoint_path), map_location="cpu")
-    state_dict = ckpt["state_dict"]
 
     if layer_index is None:
         layer_index = int(ckpt.get("layer_index", ckpt.get("layer", -1)))
     logger.info("Using WavLM layer index: %d", layer_index)
 
-    in_dim = 768 if ckpt.get("frontend") == "microsoft/wavlm-base-plus" else 1024
-    model = AASISTLHead(in_dim=in_dim).to(dev)
-    model.load_state_dict(state_dict, strict=False)
-    model.eval()
+    model = build_aasist_from_legacy(ckpt).to(dev)
+    merge_layers = model.merge_layers
+    from ml.train_cm import select_wavlm_features
 
     logger.info("Loading WavLM feature extractor onto %s", dev)
     wavlm = WavLMModel.from_pretrained("microsoft/wavlm-base-plus")
@@ -235,8 +237,9 @@ def evaluate_checkpoint_on_audio(
             w = prepare_audio_window(x, sr=sr, target_duration=4.0, random_crop=False)
             return w, label, atk
         except Exception as e:
-            logger.warning("Error loading %s: %s; zeroing", p, e)
-            return np.zeros(64000, dtype=np.float32), label, atk
+            # A failed load must stop the evaluation. A zero window with a real
+            # label would be scored as if it were silence.
+            raise AudioLoadError(f"cannot load {p}: {type(e).__name__}: {e}") from e
 
     bonafide_scores: List[float] = []
     spoof_scores: List[float] = []
@@ -258,7 +261,8 @@ def evaluate_checkpoint_on_audio(
                 audio_t = audio_t.half()
 
             with torch.no_grad():
-                hidden = wavlm(audio_t, output_hidden_states=True).hidden_states[layer_index].float()
+                hidden = select_wavlm_features(
+                    wavlm(audio_t, output_hidden_states=True), layer_index, merge_layers)
                 _, logits = model(hidden)
                 raw_llrs = (logits[:, 1] - logits[:, 0]).cpu().numpy()
                 llrs = cal_w * raw_llrs + cal_b

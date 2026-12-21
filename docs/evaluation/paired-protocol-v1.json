@@ -1,0 +1,132 @@
+{
+  "protocol_id": "vanirakshak-paired-eval",
+  "protocol_version": "1.0.0-draft",
+  "status": "draft_unlocked",
+  "approval": {
+    "status": "proposed",
+    "owner_signoff": null,
+    "note": "Every field marked status=proposed or pending is unapproved. No locked evaluation may run until owner sign-off is recorded and validate_protocol(require_locked=True) passes."
+  },
+  "provenance": {
+    "base_sha": "78680267796d5c13b9a09af1b35e5b0590c59827",
+    "historical_replay": "blocked",
+    "historical_replay_note": "C classified R42 as RECONSTRUCTION REQUIRED (issue #30). This protocol supports a reconstruction on fresh approved data and makes no historical-parity claim.",
+    "draft_reference": "draft #27 at cfea771 (docs/20, scripts/vanirakshak_eval_audit.py)"
+  },
+  "frontend": {
+    "repo": "microsoft/wavlm-base-plus",
+    "revision": {"status": "pending", "value": null, "note": "Pin the exact Hugging Face commit SHA before locking. Not invented here."},
+    "weights_digest_sha256": {"status": "pending", "value": null, "note": "SHA-256 of the pinned weights file. Pending."},
+    "hidden_state_indices": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11],
+    "hidden_state_indices_note": "Index 0 is the embedding output, so 0..11 is the embedding plus transformer layers 1-11. Matches select_wavlm_features(merge_layers=12).",
+    "hidden_width": 768,
+    "frames_per_window": 199,
+    "frames_per_window_note": "floor((64000 - 400) / 320) + 1 for the WavLM convolutional stack",
+    "frozen": true
+  },
+  "audio": {
+    "channels": 1,
+    "sample_rate_hz": 16000,
+    "window_samples": 64000,
+    "window_seconds": 4.0,
+    "crop": "centre crop when longer than the window (evaluation); training may use seeded random crop",
+    "pad": "zero-pad on the right when shorter; the number of valid samples is recorded",
+    "mask": "frame mask derived from valid_samples; padded frames are excluded from pooling",
+    "normalization": "per-window zero mean and unit variance computed over the valid samples only, applied before padding; skipped when std <= 1e-6",
+    "normalization_note": "Proposed. Differs from ml/extract_cm_features.py, which normalises after padding. Do not mix caches across this rule.",
+    "load_failure_policy": "fail closed: a failed load is an error or an explicit exclusion, never a zero window carrying a label",
+    "frontend_precision": "float16 on GPU, float32 on CPU; cached tensors stored as float16",
+    "cache_dtype": "float16",
+    "cache_tolerance": {"atol": 0.01, "rtol": 0.001, "note": "cached versus freshly extracted tensors must satisfy np.allclose with these bounds"}
+  },
+  "conditions": {
+    "all": ["clean", "g711u", "g711a", "amrnb_12k2", "amrwb_12k65"],
+    "dev_calibration": ["g711u", "g711a", "amrnb_12k2", "amrwb_12k65"],
+    "narrowband": ["g711u", "g711a", "amrnb_12k2"],
+    "reporting_only": ["amrwb_12k65"],
+    "codec_order": "the raw codec is applied to the waveform BEFORE feature extraction; features are never codec-transformed",
+    "codec_before_extraction": true
+  },
+  "pairing": {
+    "unit": "trial_id",
+    "rule": "All five conditions of a trial derive from the same source waveform and the same crop. Heads and seeds are scored on byte-identical trial lists and identical cached features.",
+    "augmentation_pairing": "Any training augmentation uses an RNG keyed on (seed, epoch, trial_id) and is identical across heads for that seed. Evaluation uses no random augmentation.",
+    "paired_transforms": "per-trial score differences between candidate and baseline, same seed, same trial, same condition",
+    "feature_digest": "sha256 of the little-endian float16 tensor bytes (layers x frames x width) after the cache dtype cast",
+    "cache_key": "sha256 of canonical JSON of {input_digest, frontend repo/revision/weights digest, hidden_state_indices, width, window spec, precision, condition, protocol_version}"
+  },
+  "grouping": {
+    "group_keys": ["group_id", "speaker_group_id", "target_group_id"],
+    "rule": "A group_id identifies the source utterance family including every codec derivative and near-duplicate. speaker_group_id and target_group_id (spoof target identity, null for bona fide) must also never straddle splits.",
+    "splits": ["train", "dev", "lock"],
+    "disjointness": "No group_id, speaker_group_id, target_group_id or trial_id may appear in more than one split.",
+    "independence_unit": "group_id; codec versions of one utterance and the three seeds are never counted as independent samples"
+  },
+  "roster": {
+    "status": "proposed",
+    "eligible_roster": "The frozen roster file lists every (trial_id, condition) of the lock split. Each trial must cover all five conditions. The auditor reconstructs the expected grid from the roster and never infers it from predictions.",
+    "attack_floor_min_spoof_n": {"status": "proposed", "value": 50, "note": "Minimum spoof trials per (attack, condition) cell for the cell to enter the worst-cell maximum."},
+    "attack_floor_min_groups": {"status": "proposed", "value": 20, "note": "Minimum distinct groups per cell."},
+    "clean_bonafide_floor_min_n": {"status": "proposed", "value": 500},
+    "below_floor_policy": "A cell below its floor is reported as ineligible with its counts and excluded from the worst-cell maximum. A cell declared in the roster with zero predictions is an incomplete cell and fails the audit.",
+    "exclusion_reasons": ["unreadable_audio", "too_short", "silent", "duplicate_content", "label_conflict", "consent_withdrawn"],
+    "exclusion_rule": "Exclusions are declared in the roster with a reason from this list before scoring. Unplanned missing predictions are failures, not exclusions."
+  },
+  "heads": {
+    "ids": ["aasist_l", "mamba2_bidir"],
+    "seeds": [42, 43, 44],
+    "num_logits": 2,
+    "logit_order": ["spoof", "genuine"],
+    "score": "score = logit[1] - logit[0] (genuine minus spoof), computed in float64 from the exported logits",
+    "decision": "genuine iff score >= threshold, compared at full float64 precision; ties are genuine",
+    "polarity": "higher score means more genuine; a spoof accepted as genuine is a miss"
+  },
+  "calibration": {
+    "per": ["head", "seed"],
+    "rule": "threshold = 5th percentile (numpy percentile, linear interpolation) of pooled genuine development scores over the four dev_calibration conditions, computed separately for each head and seed",
+    "percentile": 5.0,
+    "interpolation": "linear",
+    "data": "dev split only; the lock split never influences thresholds",
+    "threshold_storage": "float64 reproduced exactly (Python repr round trip) together with a calibration_id",
+    "no_transfer": "Thresholds from other heads, seeds or recipes (for example 21.9308) are never reused."
+  },
+  "metrics": {
+    "clean_frr": "genuine clean trials with decision spoof divided by genuine clean trials",
+    "spoof_miss": "spoof trials with decision genuine divided by spoof trials, per (seed, head, condition, attack)",
+    "worst_narrowband_miss": "maximum spoof_miss over eligible (condition in narrowband, attack) cells for one head and seed",
+    "reported_per_cell": ["numerator", "denominator", "rate"],
+    "secondary": ["EER", "minDCF"],
+    "decision_gate": {
+      "status": "proposed",
+      "mean_paired_worst_narrowband_improvement_pp_min": 5.0,
+      "max_clean_frr_increase_pp_per_seed": 2.0,
+      "max_candidate_worst_narrowband_pct": 50.0,
+      "note": "Proposed in draft #27, unapproved."
+    }
+  },
+  "uncertainty": {
+    "status": "proposed",
+    "method": "paired group bootstrap",
+    "resampling_unit": "group_id",
+    "n_resamples": 10000,
+    "seed": 20260928,
+    "interval": [2.5, 97.5],
+    "sparse_cell_policy": "exclude",
+    "sparse_cell_policy_options": ["exclude", "skip_resample", "error"],
+    "note": "Seeds are paired by index, not pooled as independent utterances."
+  },
+  "budgets": {
+    "status": "proposed",
+    "latency_ms_p95_per_window_head_only": 50.0,
+    "peak_memory_mb_head_only": 512.0,
+    "latency_note": "Head-only forward on cached features, on the target device. End-to-end capture, network and debounce latency are a separate phone gate.",
+    "cost_limit_usd": 0,
+    "cost_note": "No paid compute is authorised. Raising this value needs separate owner approval."
+  },
+  "export_contract": {
+    "trial_schema": "ml/paired_eval/schemas.py TRIAL_FIELDS",
+    "prediction_schema": "ml/paired_eval/schemas.py PREDICTION_FIELDS",
+    "head_payload": "ml/paired_eval/registry.py HEAD_PAYLOAD_FIELDS",
+    "formats": "JSON lines; NaN and Infinity literals are rejected at parse time"
+  }
+}
