@@ -534,7 +534,7 @@ receives one skips it by shape; it can never read it as ALLOW.
   that sets `claimed_identity` without `target` is rejected (`invalid_handshake`, field `target`).
 * `sample_rate` is required and must be the integer `16000` (mono int16 PCM).
   Missing, non-integer, boolean or other rates are rejected; the client
-  resamples. (v1 still accepts any integer, as before.)
+  resamples. (v1 still accepts any integer from 1 to 192000, as before; zero, negative, out-of-range, non-numeric and boolean values now close `1007`.)
 * `session_id` must match `[A-Za-z0-9._:-]{1,64}` and must not be live
   (`session_id_in_use`). v1 still lets a duplicate id replace a live session.
 * Numeric fields must be finite and in range (`prior_fraud_score` in 0..1,

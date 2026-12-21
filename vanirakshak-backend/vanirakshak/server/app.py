@@ -1118,6 +1118,8 @@ async def stream_endpoint(ws: WebSocket) -> None:
         try:
             sid = handshake.get("session_id") or f"ws-{uuid.uuid4().hex[:8]}"
             sr = int(handshake.get("sample_rate", 16000))
+            if isinstance(handshake.get("sample_rate"), bool) or not (1 <= sr <= 192000):
+                raise ValueError("sample_rate out of range")
             ctx = SessionContext(
                 caller_id=str(handshake.get("caller_id", "")),
                 claimed_identity=claimed,
@@ -1127,7 +1129,7 @@ async def stream_endpoint(ws: WebSocket) -> None:
                 target=v2.legacy_target(raw_claim, resolved=claimed),
             )
         except (TypeError, ValueError, OverflowError):
-            await _reject(v2.HandshakeError("invalid_handshake", "", "handshake field has the wrong type"))
+            await _reject(v2.HandshakeError("invalid_handshake", "", "handshake field has the wrong type or range"))
             return
     sess = CallSession(sid, ctx, audit=AUDIT, pipeline=PIPELINE)
     sess.set_sample_rate(sr)

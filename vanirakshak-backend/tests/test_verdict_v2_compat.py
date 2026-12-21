@@ -95,16 +95,88 @@ def test_old_client_new_server_legacy_shape_unchanged(client, anchor) -> None:
         assert verdict["metrics"]["asv_evaluated"] in (True, False)
 
 
-def test_old_client_malformed_handshake_closes_instead_of_crashing(client) -> None:
+@pytest.mark.parametrize("handshake", [
+    [1, 2, 3], 5, "x", None, True, [],                       # JSON array / scalar / null
+    {"sample_rate": "sixteen"}, {"sample_rate": 0}, {"sample_rate": -16000}, {"sample_rate": "0"},
+    {"sample_rate": None}, {"sample_rate": True}, {"sample_rate": {}}, {"sample_rate": 10 ** 9},
+    {"sample_rate": 1e400},                                   # json.dumps -> Infinity
+    {"sample_rate": 16000, "prior_fraud_score": "high"},
+], ids=lambda h: json.dumps(h)[:40])
+def test_v1_malformed_handshake_closes_1007_without_traceback(client, capfd, handshake) -> None:
+    before = set(SESSIONS)
     with client.websocket_connect("/ws/stream") as ws:
-        ws.send_text(json.dumps({"sample_rate": "sixteen"}))
+        ws.send_text(json.dumps(handshake))
         msg = ws.receive_json()
-        assert msg["code"] == "invalid_handshake"
+        assert msg["type"] == "error" and msg["code"] == "invalid_handshake"
         assert ws.receive()["code"] == 1007
+    assert set(SESSIONS) == before          # no session was created
+    out = capfd.readouterr()
+    assert "Traceback" not in out.out + out.err
+
+
+def test_v1_valid_handshake_still_accepted_after_validation(client) -> None:
+    for sr in (SR, "16000", 8000):  # legacy leniency kept for real rates and numeric strings
+        with client.websocket_connect("/ws/stream") as ws:
+            ws.send_text(json.dumps({"sample_rate": sr, "session_id": f"t-ok-{sr}"}))
+            assert ws.receive_json()["type"] == "session_ack"
+
+
+class _GatedSemantic:
+    """Stand-in for SEMANTIC_SIGNAL whose ASR pass blocks until released."""
+
+    def __init__(self) -> None:
+        self.started = threading.Event()
+        self.release = threading.Event()
+
+    def analyze_window(self, pcm, sr):
+        self.started.set()
+        assert self.release.wait(10)
+        return {"available": True, "transcript": "late", "semantic_risk": 0.9, "keyword_risk": 0.9,
+                "claim_risk": 0.0, "reason": None}
+
+
+def _wait_for(cond, timeout: float = 5.0) -> bool:
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        if cond():
+            return True
+        time.sleep(0.02)
+    return False
+
+
+def test_asr_callback_completing_after_reset_is_discarded(client, monkeypatch) -> None:
+    gate = _GatedSemantic()
+    monkeypatch.setattr(app_module, "SEMANTIC_SIGNAL", gate)
     with client.websocket_connect("/ws/stream") as ws:
-        ws.send_text(json.dumps([1, 2, 3]))
-        assert ws.receive_json()["code"] == "invalid_handshake"
-        assert ws.receive()["code"] == 1007
+        ws.send_text(json.dumps(v2_handshake(session_id="t-late-asr")))
+        ws.receive_json()
+        assert first_verdict(ws)["epoch"] == 1
+        assert gate.started.wait(5), "ASR pass was never scheduled"
+        sess = SESSIONS["t-late-asr"]
+
+        ws.send_text(json.dumps({"type": "evidence_reset", "event_id": "late-1", "epoch": 1, "reason": "gap"}))
+        assert ws.receive_json()["epoch"] == 2
+        assert sess.epoch == 2 and sess._semantic_state["semantic_risk"] == 0.0
+
+        gate.release.set()                       # the epoch-1 ASR pass now completes
+        time.sleep(0.5)                          # give the loop ample time to apply it
+        assert sess._semantic_state["semantic_risk"] == 0.0, "stale ASR result refreshed the new epoch"
+        assert sess._semantic_state.get("transcript", "") == ""
+
+
+def test_asr_callback_in_same_epoch_is_applied(client, monkeypatch) -> None:
+    """Positive control: without a reset the same callback does update the session,
+    so the discard test above is sensitive to the epoch guard."""
+    gate = _GatedSemantic()
+    monkeypatch.setattr(app_module, "SEMANTIC_SIGNAL", gate)
+    with client.websocket_connect("/ws/stream") as ws:
+        ws.send_text(json.dumps(v2_handshake(session_id="t-same-asr")))
+        ws.receive_json()
+        first_verdict(ws)
+        assert gate.started.wait(5)
+        sess = SESSIONS["t-same-asr"]
+        gate.release.set()
+        assert _wait_for(lambda: sess._semantic_state.get("semantic_risk") == 0.9)
 
 
 def test_non_json_first_frame_still_1003(client) -> None:
