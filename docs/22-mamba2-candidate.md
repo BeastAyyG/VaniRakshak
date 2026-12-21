@@ -47,4 +47,4 @@ Stop and report if: installed packages differ from the pinned commits; kernel im
 After E's signed protocol, F's credible control and separate compute approval: one development-only seed-42 pilot on E's cached features, using E's export/loader, reporting head size, memory, throughput and end-to-end latency with attributable costs. Export raw predictions to H. Then request the six runs. No test-set tuning. A negative or inconclusive result is reported as such.
 
 ## Tests run
-`python -m pytest tests/mamba2 -q`: 10 passed, 2 skipped (registry tests need E's harness). Against E's harness files (`d7bb83a`, copied in scratch, not committed): `tests/mamba2` plus `tests/paired_eval/test_registry.py` 38 passed. All use the fake block; the real kernel did not run.
+`python -m pytest tests/mamba2 -q`: 10 passed, 2 skipped (registry tests need E's harness). Against E's harness files (`d7bb83a`, copied in scratch, not committed): `tests/mamba2` plus E's registry tests (tests/paired_eval, not in this branch) 38 passed. All use the fake block; the real kernel did not run.
