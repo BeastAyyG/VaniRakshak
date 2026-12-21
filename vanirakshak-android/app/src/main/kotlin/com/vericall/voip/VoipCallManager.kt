@@ -5,6 +5,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.util.Log
+import com.vericall.audio.ScoringWireAdapter
 import com.vericall.audio.VaniStreamingClient
 import org.json.JSONObject
 import org.webrtc.DataChannel
@@ -40,6 +41,14 @@ import kotlin.math.sqrt
  * come back through VaniStreamingClient.onVerdictJson and are mapped to the
  * in-call banner by VoipVerdictPolicy. No second AudioRecord is opened, so
  * there is no mic contention with WebRTC.
+ *
+ * PROVENANCE: the relayed PCM is the peer's microphone (or its test feeder),
+ * NOT the decoded media this device plays. The pinned WebRTC 123.0.0 Java API
+ * has no decoded-receive hook, so this path stays labelled "cooperative
+ * prototype". Frames are wrapped in PcmFrame headers (origin, generation, seq,
+ * sample index, sender clock) and gated by RemoteStreamTracker; unframed or
+ * stale audio never reaches the scorer, and verdicts are shown only while the
+ * tracker holds fresh evidence. See docs/voip/received-audio-evidence.md.
  */
 class VoipCallManager(
     private val appContext: Context,
@@ -60,6 +69,12 @@ class VoipCallManager(
         fun onBanner(banner: VoipBanner)
         fun onTestLog(line: String)
         fun onAudioStats(sentSamples: Long, receivedSamples: Long, rms: Double)
+        /** Source/freshness changed (mute, gap, loss, replacement, reconnect, end, ...). */
+        fun onStreamStatus(status: StreamStatus) {}
+        /** A scorer result was withheld; [reason] says why (stale, wrong peer, not fresh, ...). */
+        fun onVerdictRejected(reason: InvalidationReason) {}
+        /** Typed v2 verdict that passed the freshness/source gate. Raw payload for D to render. */
+        fun onTypedVerdict(event: ScoringWireAdapter.Event.Typed, status: StreamStatus) {}
     }
 
     companion object {
@@ -78,6 +93,13 @@ class VoipCallManager(
     private var pcmChannel: DataChannel? = null
     @Volatile private var pcmChannelOpen = false
     private var streamingClient: VaniStreamingClient? = null
+    @Volatile private var tracker: RemoteStreamTracker? = null
+    private val sequencer = PcmFrameSequencer()
+    @Volatile private var micMuted = false
+    private var lastMarkerMs = 0L
+    private var senderSendFailures = 0L
+    private var adm: JavaAudioDeviceModule? = null
+    private var lastStatusKey: List<Any?>? = null
 
     @Volatile private var state = CallState.IDLE
     @Volatile private var activeCallId: String? = null
@@ -138,11 +160,12 @@ class VoipCallManager(
         isCaller = true
         remoteDescSet = false
         pendingIce.clear()
+        beginStream(callId, peer)
         peerConnection = createPeerConnection(callId)
         // Caller creates the PCM data channel up front.
         pcmChannel = peerConnection?.createDataChannel(
             PCM_CHANNEL_LABEL, DataChannel.Init()
-        )?.also { it.registerObserver(dataObserver) }
+        )?.also { it.registerObserver(PcmObserver(callId, peer)) }
         setState(CallState.CALLING, peer, callId)
         signaling?.call(userId, peer, callId)
         testLog("call_placed to=$peer call=$callId")
@@ -187,6 +210,13 @@ class VoipCallManager(
     }
 
     private fun stopCallResources() {
+        tracker?.let { t ->
+            t.end()
+            emitStatus(t, force = true)
+        }
+        tracker = null
+        micMuted = false
+        runCatching { adm?.setMicrophoneMute(false) }
         runCatching { streamingClient?.stop() }
         streamingClient = null
         runCatching { pcmChannel?.close() }
@@ -226,6 +256,7 @@ class VoipCallManager(
             isCaller = false
             remoteDescSet = false
             pendingIce.clear()
+            beginStream(callId, from)
             peerConnection = createPeerConnection(callId)
             // Callee waits for onDataChannel for the PCM channel.
             setState(CallState.RINGING, from, callId)
@@ -352,6 +383,7 @@ class VoipCallManager(
             val adm = JavaAudioDeviceModule.builder(appContext)
                 .setSamplesReadyCallback(micTap)
                 .createAudioDeviceModule()
+            this.adm = adm
             factory = PeerConnectionFactory.builder()
                 .setAudioDeviceModule(adm)
                 .createPeerConnectionFactory()
@@ -407,8 +439,10 @@ class VoipCallManager(
         override fun onDataChannel(channel: DataChannel) {
             testLog("datachannel_incoming label=${channel.label()}")
             if (channel.label() == PCM_CHANNEL_LABEL) {
+                if (pcmChannel != null) tracker?.onReplacement()
                 pcmChannel = channel
-                channel.registerObserver(dataObserver)
+                val callId = activeCallId ?: return
+                channel.registerObserver(PcmObserver(callId, activePeer ?: return))
             }
         }
 
@@ -432,27 +466,79 @@ class VoipCallManager(
         override fun onRenegotiationNeeded() {}
     }
 
-    private val dataObserver = object : DataChannel.Observer {
+    private inner class PcmObserver(
+        private val callId: String,
+        private val peer: String
+    ) : DataChannel.Observer {
+        private var wasOpen = false
+
         override fun onStateChange() {
             val open = pcmChannel?.state() == DataChannel.State.OPEN
             pcmChannelOpen = open
+            if (wasOpen && !open && callId == activeCallId) tracker?.onLocalLoss()
+            wasOpen = open
             testLog("datachannel_state open=$open")
+            tracker?.let { emitStatus(it) }
         }
 
         override fun onMessage(buffer: DataChannel.Buffer) {
             if (!buffer.binary) return
+            val t = tracker ?: return
             val bytes = ByteArray(buffer.data.remaining())
             buffer.data.get(bytes)
-            if (bytes.size % 2 != 0) return
-            val pcm = ShortArray(bytes.size / 2)
-            ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN).asShortBuffer().get(pcm)
-            remoteReceivedSamples += pcm.size
-            // This PCM is the remote party's voice at 16 kHz mono: score it.
-            streamingClient?.sendPcm(pcm)
+            // Late callbacks from a finished or replaced call are rejected
+            // by the tracker (wrong call) and never reach the scorer.
+            val ids = if (callId == activeCallId) peer else "stale:$peer"
+            when (val d = t.onFrame(PcmFrameCodec.decode(bytes), callId, ids, SystemClock.elapsedRealtime())) {
+                is FrameDecision.Accept -> {
+                    remoteReceivedSamples += d.frame.samples.size
+                    // Peer-mic PCM (see class doc): score it, but only framed,
+                    // in-order, current-generation samples get this far.
+                    val client = streamingClient
+                    if (client == null) t.onDeliveryFailure() else client.sendPcm(d.frame.samples)
+                }
+                is FrameDecision.Reject -> testLog("pcm_frame_rejected reason=${d.reason}")
+            }
+            emitStatus(t)
         }
 
         override fun onBufferedAmountChange(previousAmount: Long) {}
     }
+
+    private fun beginStream(callId: String, peer: String) {
+        tracker = RemoteStreamTracker(callId, peer)
+        lastStatusKey = null
+        synchronized(micLock) { sequencer.newGeneration(); micPos = 0 }
+    }
+
+    private fun emitStatus(t: RemoteStreamTracker, force: Boolean = false) {
+        val s = t.status(SystemClock.elapsedRealtime())
+        val key = listOf(s.freshness, s.origin, s.generation, s.epoch, s.lastReason)
+        synchronized(this) {
+            if (!force && key == lastStatusKey) return
+            lastStatusKey = key
+        }
+        mainHandler.post { listener.onStreamStatus(s) }
+        testLog("stream_status fresh=${s.freshness} origin=${s.origin} gen=${s.generation} epoch=${s.epoch} reason=${s.lastReason} missing=${s.missingFrames}")
+    }
+
+    /** Local mute: tells the peer's tracker to withdraw evidence; unmute starts a new generation. */
+    fun setMuted(muted: Boolean) {
+        if (micMuted == muted) return
+        micMuted = muted
+        runCatching { adm?.setMicrophoneMute(muted) }
+        synchronized(micLock) {
+            micPos = 0
+            if (muted) {
+                sendPcmFrame(sequencer.mutedMarker(currentOrigin(), SystemClock.elapsedRealtime()))
+            } else {
+                sequencer.newGeneration()
+            }
+        }
+        testLog("mic_muted=$muted")
+    }
+
+    private fun currentOrigin() = if (testPcmFeeder != null) AudioOrigin.TEST_FEEDER else AudioOrigin.LIVE_MIC
 
     private open class SimpleSdpObserver : SdpObserver {
         override fun onCreateSuccess(desc: SessionDescription) {}
@@ -468,6 +554,16 @@ class VoipCallManager(
     private val micTap = JavaAudioDeviceModule.SamplesReadyCallback { samples ->
         try {
             if (state != CallState.ACTIVE && state != CallState.CALLING && state != CallState.RINGING) return@SamplesReadyCallback
+            if (micMuted) {
+                val now = SystemClock.elapsedRealtime()
+                synchronized(micLock) {
+                    if (now - lastMarkerMs >= 100) {
+                        lastMarkerMs = now
+                        sendPcmFrame(sequencer.mutedMarker(currentOrigin(), now))
+                    }
+                }
+                return@SamplesReadyCallback
+            }
             val data = samples.data ?: return@SamplesReadyCallback
             if (data.isEmpty()) return@SamplesReadyCallback
             // Test hook: file-based PCM replaces the live mic when set.
@@ -497,7 +593,7 @@ class VoipCallManager(
                     offset += take
                     if (micPos >= micBuf.size) {
                         micPos = 0
-                        sendPcmFrame(micBuf.copyOf())
+                        sendPcmFrame(sequencer.next(currentOrigin(), micBuf.copyOf(), SystemClock.elapsedRealtime()))
                     }
                 }
             }
@@ -522,13 +618,16 @@ class VoipCallManager(
         }
     }
 
-    private fun sendPcmFrame(frame: ShortArray) {
+    private fun sendPcmFrame(frame: PcmFrame) {
         val ch = pcmChannel
-        if (!pcmChannelOpen || ch == null) return
-        if (state != CallState.ACTIVE) return
-        val bytes = ByteArray(frame.size * 2)
-        ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN).asShortBuffer().put(frame)
-        runCatching { ch.send(DataChannel.Buffer(ByteBuffer.wrap(bytes), true)) }
+        if (!pcmChannelOpen || ch == null || state != CallState.ACTIVE) {
+            // The sequence number is already consumed, so the peer sees a gap.
+            senderSendFailures++
+            return
+        }
+        val bytes = PcmFrameCodec.encode(frame)
+        val ok = runCatching { ch.send(DataChannel.Buffer(ByteBuffer.wrap(bytes), true)) }.getOrDefault(false)
+        if (!ok) senderSendFailures++
     }
 
     /**
@@ -586,7 +685,17 @@ class VoipCallManager(
             wsUrl = "ws://$scorerHost:8000/ws/stream",
             callerId = "voip:$peer"
         )
-        client.onVerdictJson = { json -> handleVerdictJson(json) }
+        client.onVerdictJson = { json -> if (client === streamingClient) handleVerdictJson(json) }
+        client.onTypedEvent = { ev -> if (client === streamingClient) handleTypedEvent(ev) }
+        client.onDeliveryFailure = {
+            if (client === streamingClient) tracker?.let { it.onDeliveryFailure(); emitStatus(it) }
+        }
+        client.onSessionReset = { why ->
+            if (client === streamingClient) {
+                testLog("scoring_session_reset why=$why")
+                tracker?.let { it.onReconnect(); emitStatus(it) }
+            }
+        }
         client.onExhausted = {
             mainHandler.post {
                 listener.onBanner(
@@ -600,17 +709,59 @@ class VoipCallManager(
         testLog("scoring_started peer=$peer")
     }
 
+    /** Gate shared by legacy and typed results. Returns the origin when allowed. */
+    private fun gateVerdict(
+        callId: String? = null, peer: String? = null, gen: Long? = null, windowEnd: Long? = null
+    ): AudioOrigin? {
+        val t = tracker ?: return null
+        val d = t.acceptVerdict(SystemClock.elapsedRealtime(), callId, peer, gen, windowEnd)
+        if (!d.accepted) {
+            val reason = d.reason ?: InvalidationReason.NOT_FRESH
+            mainHandler.post {
+                listener.onVerdictRejected(reason)
+                listener.onBanner(VoipBanner(VoipBannerLevel.NEUTRAL, "No current scoring evidence", "withheld: $reason"))
+                testLog("verdict_withheld reason=$reason")
+            }
+            return null
+        }
+        return d.origin
+    }
+
+    private fun labelled(b: VoipBanner, origin: AudioOrigin?): VoipBanner {
+        val feeder = origin == AudioOrigin.TEST_FEEDER
+        return b.copy(
+            title = (if (feeder) "TEST FEEDER: " else "") + b.title,
+            detail = b.detail + ", source=" + (origin?.name ?: "unknown") + ", cooperative-relay(unverified playback)"
+        )
+    }
+
     private fun handleVerdictJson(json: JSONObject) {
         val pSpoof = json.optDouble("p_spoof", Double.NaN)
-        if (pSpoof.isNaN()) return
+        if (pSpoof.isNaN() || pSpoof.isInfinite()) return
+        val origin = gateVerdict() ?: return
         val tier = json.optString("tier", null)
         val tierOverride = json.optJSONObject("metrics")?.optString("tier_override", null)
-        val banner = VoipVerdictPolicy.decide(pSpoof, tier, tierOverride)
+        val banner = labelled(VoipVerdictPolicy.decide(pSpoof, tier, tierOverride), origin)
         mainHandler.post {
             listener.onBanner(banner)
             testLog(
                 "verdict p_spoof=%.4f tier=%s override=%s banner=%s".format(pSpoof, tier, tierOverride, banner.level)
             )
+        }
+    }
+
+    /**
+     * Typed v2 result: routed without risk_score/p_spoof. Banner stays
+     * neutral because v2 thresholds are not approved; D renders the payload.
+     */
+    private fun handleTypedEvent(ev: ScoringWireAdapter.Event.Typed) {
+        val origin = gateVerdict(ev.callId, ev.peer, ev.generation, ev.windowEndSample) ?: return
+        val t = tracker ?: return
+        val status = t.status(SystemClock.elapsedRealtime())
+        mainHandler.post {
+            listener.onTypedVerdict(ev, status)
+            listener.onBanner(labelled(VoipBanner(VoipBannerLevel.NEUTRAL, "Scoring result received", "typed verdict"), origin))
+            testLog("typed_verdict accepted origin=$origin gen=${status.generation} epoch=${status.epoch}")
         }
     }
 

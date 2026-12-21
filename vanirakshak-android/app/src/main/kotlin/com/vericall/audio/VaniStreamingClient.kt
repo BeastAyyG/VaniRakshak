@@ -46,6 +46,15 @@ class VaniStreamingClient(
      * carries risk_score; session_ack is skipped.
      */
     var onVerdictJson: ((JSONObject) -> Unit)? = null
+    /**
+     * Typed events (see ScoringWireAdapter). Fires for typed v2 verdicts, which
+     * need no legacy risk fields; independent of onVerdictJson.
+     */
+    var onTypedEvent: ((ScoringWireAdapter.Event.Typed) -> Unit)? = null
+    /** A chunk could not be queued (no handshake, no socket, or send refused). */
+    var onDeliveryFailure: (() -> Unit)? = null
+    /** Scorer session ended or replaced; earlier windows are gone server-side. */
+    var onSessionReset: ((String) -> Unit)? = null
     var onStatus: ((String) -> Unit)? = null
     /** Fires when the stream dies permanently so the caller can fall back to on-device analysis. */
     var onExhausted: (() -> Unit)? = null
@@ -84,14 +93,19 @@ class VaniStreamingClient(
     }
 
     /** Push one PCM chunk (mono 16-bit @16kHz) as a binary frame. No-op until the handshake is sent. */
-    fun sendPcm(pcm: ShortArray, count: Int = pcm.size) {
-        if (!handshakeSent) return
-        val ws = socket ?: return
+    fun sendPcm(pcm: ShortArray, count: Int = pcm.size): Boolean {
         val n = count.coerceAtMost(pcm.size)
-        if (n <= 0) return
+        if (n <= 0) return true
+        val ws = socket
+        if (!handshakeSent || ws == null) {
+            mainHandler.post { onDeliveryFailure?.invoke() }
+            return false
+        }
         val bytes = ByteArray(n * 2)
         ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN).asShortBuffer().put(pcm, 0, n)
-        ws.send(ByteString.of(*bytes))
+        val ok = ws.send(ByteString.of(*bytes))
+        if (!ok) mainHandler.post { onDeliveryFailure?.invoke() }
+        return ok
     }
 
     fun stop() {
@@ -130,6 +144,7 @@ class VaniStreamingClient(
 
     private inner class Listener : WebSocketListener() {
         override fun onOpen(webSocket: WebSocket, response: Response) {
+            if (everConnected) mainHandler.post { onSessionReset?.invoke("reconnect") }
             everConnected = true
             attempt = 0
             val handshake = JSONObject().apply {
@@ -148,6 +163,10 @@ class VaniStreamingClient(
         }
 
         override fun onMessage(webSocket: WebSocket, text: String) {
+            (ScoringWireAdapter.classify(text) as? ScoringWireAdapter.Event.Typed)?.let { typed ->
+                typed.sessionId?.let { sessionId = it }
+                mainHandler.post { onTypedEvent?.invoke(typed) }
+            }
             try {
                 val raw = JSONObject(text)
                 if (raw.optString("type") != "session_ack" && raw.has("risk_score")) {
@@ -165,6 +184,7 @@ class VaniStreamingClient(
             Log.w(TAG, "ws failure: ${t.message}")
             handshakeSent = false
             socket = null
+            if (everConnected) mainHandler.post { onSessionReset?.invoke("connection_failure") }
             if (!everConnected && attempt == 0) {
                 // Fast-fail the very first attempt so offline fallback kicks in
                 // without waiting through the whole backoff chain.
@@ -178,7 +198,10 @@ class VaniStreamingClient(
         override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
             handshakeSent = false
             socket = null
-            if (!manualClose) scheduleReconnect()
+            if (!manualClose) {
+                mainHandler.post { onSessionReset?.invoke("closed") }
+                scheduleReconnect()
+            }
         }
     }
 
