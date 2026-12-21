@@ -1,0 +1,63 @@
+{
+  "total_rows": 70619,
+  "by_split_label": {
+    "dev/bonafide": 4661,
+    "dev/spoof": 15959,
+    "lock/bonafide": 4558,
+    "lock/spoof": 16474,
+    "train/bonafide": 2998,
+    "train/spoof": 25969
+  },
+  "by_source": {
+    "asvspoof5-dev": 41652,
+    "asvspoof5-train": 28967
+  },
+  "by_split_attack": {
+    "dev/A09": 2059,
+    "dev/A10": 2032,
+    "dev/A11": 1981,
+    "dev/A12": 1965,
+    "dev/A13": 1983,
+    "dev/A14": 1959,
+    "dev/A15": 1956,
+    "dev/A16": 2024,
+    "dev/bonafide": 4661,
+    "lock/A09": 2075,
+    "lock/A10": 2050,
+    "lock/A11": 2094,
+    "lock/A12": 2049,
+    "lock/A13": 2053,
+    "lock/A14": 2039,
+    "lock/A15": 2022,
+    "lock/A16": 2092,
+    "lock/bonafide": 4558,
+    "train/A01": 3226,
+    "train/A02": 3278,
+    "train/A03": 3247,
+    "train/A04": 3192,
+    "train/A05": 3177,
+    "train/A06": 3235,
+    "train/A07": 3389,
+    "train/A08": 3225,
+    "train/bonafide": 2998
+  },
+  "eligible": {
+    "dev/eligible": 20619,
+    "dev/excluded:too_short_for_head": 1,
+    "lock/eligible": 21031,
+    "lock/excluded:too_short_for_head": 1,
+    "train/eligible": 28967
+  },
+  "speakers_per_split": {
+    "train": 400,
+    "dev": 384,
+    "lock": 379
+  },
+  "hours": 177.78,
+  "sample_rate": 16000,
+  "licence": "ODC-By-1.0",
+  "not_downloaded": {
+    "train": 153390,
+    "dev": 99298
+  }
+}
