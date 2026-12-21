@@ -307,7 +307,7 @@ class VerdictV2ContractTest {
     // ---------------- gate: session, peer, seq, epoch, expiry, latch ----------------
 
     private fun gate(peer: String? = "bob"): VerdictV2Gate =
-        VerdictV2Gate(peer, newId = { "id" + (counter++) }).also { it.bindSession("s1", 1) }
+        VerdictV2Gate(peer, newId = { "id" + (counter++) }).also { it.bindSession("s1", 1, ScoringWireAdapter.LatchInfo.Known(false, false, null, null)) }
     private var counter = 0
 
     @Test fun acceptsThenRejectsDuplicateLateWrongSessionWrongPeer() {
@@ -436,7 +436,7 @@ class VerdictV2ContractTest {
         assertTrue(g.acceptVerdict(verdict(verdictJson(seq = 1)), 10).authorized)
         g.onReconnect()
         assertEquals(InvalidationReason.WRONG_SESSION, g.acceptVerdict(verdict(verdictJson(seq = 2)), 11).reason)
-        g.bindSession("s2", 1)
+        g.bindSession("s2", 1, ScoringWireAdapter.LatchInfo.Known(false, false, null, null))
         assertTrue(g.takeReconnectResetOwed()); assertFalse(g.takeReconnectResetOwed())
         assertEquals(InvalidationReason.WRONG_SESSION, g.acceptVerdict(verdict(verdictJson(seq = 1, session = "s1")), 12).reason)
         assertTrue(g.acceptVerdict(verdict(verdictJson(seq = 1, session = "s2")), 13).accepted)

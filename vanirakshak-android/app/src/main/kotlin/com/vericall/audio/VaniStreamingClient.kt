@@ -36,7 +36,13 @@ class VaniStreamingClient(
     private val targetMode: String = "none",
     private val targetUserId: String? = null,
     /** v2 only: sent as target.peer_id and echoed back in identity.target.peer_id. */
-    val peerId: String? = null
+    val peerId: String? = null,
+    /**
+     * v2 only: the CALL's session id. Reused verbatim on every reconnect so the
+     * server can restore an active BLOCK latch (PROTOCOL 10.6, F5). Pass a new
+     * value only for a new call. Must match [A-Za-z0-9._:-]{1,64}.
+     */
+    fixedSessionId: String? = null
 ) {
 
     companion object {
@@ -44,6 +50,13 @@ class VaniStreamingClient(
         private const val SAMPLE_RATE = 16000
         private val BACKOFF_MS = longArrayOf(1000, 2000, 4000, 8000, 15000)
         private const val MAX_ATTEMPTS = 5
+
+        /**
+         * Session id for the next connection. v2: the call's id, unchanged on every
+         * reconnect (the server restores a BLOCK latch by it). v1: a fresh id.
+         */
+        fun sessionIdForConnect(current: String, verdictSchema: Int): String =
+            if (verdictSchema == 2) current else "android-${UUID.randomUUID()}"
     }
 
     var onSnapshot: ((VaniRiskBus.Snapshot) -> Unit)? = null
@@ -70,7 +83,7 @@ class VaniStreamingClient(
     /** Fires when the stream dies permanently so the caller can fall back to on-device analysis. */
     var onExhausted: (() -> Unit)? = null
     /** Current session id (client-generated per PROTOCOL §1, ack may echo it). */
-    var sessionId: String = "android-${UUID.randomUUID()}"
+    var sessionId: String = fixedSessionId ?: "android-${UUID.randomUUID()}"
         private set
 
     private val mainHandler: Handler by lazy { Handler(Looper.getMainLooper()) }
@@ -98,7 +111,8 @@ class VaniStreamingClient(
     private fun connect() {
         if (manualClose) return
         // Fresh session per reconnect — server discards old call state (PROTOCOL §6).
-        sessionId = "android-${UUID.randomUUID()}"
+        // v2: the call keeps its id across reconnects (latch restore); v1 rotates it.
+        sessionId = sessionIdForConnect(sessionId, verdictSchema)
         val request = Request.Builder().url(wsUrl).build()
         socket = client.newWebSocket(request, Listener())
     }
@@ -168,7 +182,7 @@ class VaniStreamingClient(
         override fun onOpen(webSocket: WebSocket, response: Response) {
             if (everConnected) mainHandler.post { onSessionReset?.invoke("reconnect") }
             everConnected = true
-            attempt = 0
+            if (verdictSchema != 2) attempt = 0 // v2: reset only once a v2 ack arrives, so an id-in-use loop stays bounded
             negotiatedSchema = null
             val handshake = if (verdictSchema == 2) {
                 ScoringWireAdapter.buildHandshake(sessionId, targetMode, targetUserId, peerId, callerId)
@@ -192,7 +206,8 @@ class VaniStreamingClient(
                 val ev = ScoringWireAdapter.classify(text)
                 if (ev is ScoringWireAdapter.Event.Ack) {
                     negotiatedSchema = if (ev.verdictSchema == 2) 2 else 1
-                    ev.sessionId?.let { sessionId = it }
+                    if (ev.verdictSchema == 2) attempt = 0
+                    // The call's id is ours; a differing echo is surfaced to the owner, never adopted.
                 }
                 if (ev !is ScoringWireAdapter.Event.LegacyVerdict && ev !is ScoringWireAdapter.Event.Unknown) {
                     mainHandler.post { onEvent?.invoke(ev) }
@@ -242,7 +257,7 @@ class VaniStreamingClient(
         val json = JSONObject(text)
         // Handshake ack carries no tier/risk_score — skip by shape (PROTOCOL §1).
         if (json.optString("type") == "session_ack") {
-            json.optString("session_id").takeIf { it.isNotBlank() }?.let { sessionId = it }
+            if (verdictSchema != 2) json.optString("session_id").takeIf { it.isNotBlank() }?.let { sessionId = it }
             return null
         }
         if (!json.has("risk_score")) return null

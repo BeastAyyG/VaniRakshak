@@ -83,6 +83,13 @@ class VoipCallManager(
         fun onVerdictV2(verdict: ScoringWireAdapter.V2Verdict, authorized: Boolean, status: StreamStatus) {}
         /** An evidence_reset was due (wire reason). No earlier verdict authorizes any more. */
         fun onEvidenceInvalidated(reason: String) {}
+        /**
+         * Interlock state of this call. [latched] stays true for the rest of the
+         * call once set (also across reconnects of the same call). [restored] means
+         * the server re-applied it on reconnect, before any fresh audio. [unknown]
+         * means the server's latch state was missing or malformed: nothing authorizes.
+         */
+        fun onLatchState(latched: Boolean, restored: Boolean, unknown: Boolean, reason: String?) {}
     }
 
     companion object {
@@ -91,6 +98,17 @@ class VoipCallManager(
         private val factoryInit = AtomicBoolean(false)
         private const val PCM_FRAME_SAMPLES = 1600 // 100 ms @ 16 kHz
         private const val PCM_CHANNEL_LABEL = "voip-pcm"
+
+        /**
+         * Scorer session id = call identity (PROTOCOL 10.6). Stable for one call and
+         * user, different per call (so a new call inherits no latch) and per user (both
+         * ends score on the same backend). Matches the server's [A-Za-z0-9._:-]{1,64}.
+         */
+        fun scorerSessionId(callId: String, userId: String): String {
+            val call = callId.replace(Regex("[^A-Za-z0-9._:-]"), "_").take(40)
+            val user = userId.replace(Regex("[^A-Za-z0-9._:-]"), "_").take(20)
+            return "vc-$call-$user"
+        }
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -700,12 +718,16 @@ class VoipCallManager(
         v2Negotiated = null
         // v2 is opt-in; no claimed_identity; no enrolled target is known for a
         // VoIP peer, so target.mode = none and peer_id rides under target.
+        // The scorer session id IS the call identity (PROTOCOL 10.6): derived from the
+        // call id (plus this user, since both ends score on the same backend) and reused
+        // for every reconnect; a new call has a new call id and so a new, unlatched session.
         val client = VaniStreamingClient(
             wsUrl = "ws://$scorerHost:8000/ws/stream",
             callerId = "voip:$peer",
             verdictSchema = 2,
             targetMode = "none",
-            peerId = peer
+            peerId = peer,
+            fixedSessionId = scorerSessionId(activeCallId ?: UUID.randomUUID().toString(), userId)
         )
         client.onEvent = { ev -> if (client === streamingClient) handleScoringEvent(client, g, ev) }
         client.onDeliveryFailure = {
@@ -767,18 +789,32 @@ class VoipCallManager(
                     )
                     return
                 }
+                if (ev.sessionId != client.sessionId) {
+                    // The server answered for a different session: not our call. Fail closed.
+                    v2Negotiated = false
+                    g.revoke()
+                    testLog("scoring_ack_session_mismatch")
+                    listener.onBanner(VoipBanner(VoipBannerLevel.NEUTRAL, "Scoring unavailable", "session id mismatch"))
+                    return
+                }
                 v2Negotiated = true
-                g.bindSession(ev.sessionId ?: client.sessionId, ev.epoch)
-                testLog("scoring_ack epoch=${ev.epoch} rev=${ev.contractRevision}")
+                g.bindSession(client.sessionId, ev.epoch, ev.latch)
+                testLog("scoring_ack epoch=${ev.epoch} rev=${ev.contractRevision} latch=${ev.latch}")
+                announceLatch(g, "ack")
                 if (g.takeReconnectResetOwed()) g.requestReset("reconnect")?.let { sendReset(client, it) }
             }
             is ScoringWireAdapter.Event.Verdict -> handleVerdictV2(g, ev.verdict, now)
             is ScoringWireAdapter.Event.ResetAck -> {
                 testLog("evidence_reset_ack epoch=${ev.epoch} fresh_window=${ev.freshWindowRequired}")
-                g.onResetAck(ev.eventId, ev.epoch)?.let { sendReset(client, it) }
+                val next = g.onResetAck(ev.eventId, ev.epoch, ev.latch)
+                announceLatch(g, "reset_ack")
+                next?.let { sendReset(client, it) }
             }
-            is ScoringWireAdapter.Event.PolicyState ->
-                g.onPolicyState(ev.epoch)?.let { sendReset(client, it) }
+            is ScoringWireAdapter.Event.PolicyState -> {
+                val next = g.onPolicyState(ev.epoch, ev.latch)
+                announceLatch(g, "policy_state")
+                next?.let { sendReset(client, it) }
+            }
             is ScoringWireAdapter.Event.Rejected -> {
                 testLog("event_rejected reason=${ev.reason} epoch=${ev.epoch}")
                 if (g.onEventRejected(ev.eventId, ev.reason)) client.sendControl(ScoringWireAdapter.buildResync())
@@ -799,6 +835,29 @@ class VoipCallManager(
                 listener.onVerdictRejected(InvalidationReason.MALFORMED_VERDICT)
             }
             else -> {}
+        }
+    }
+
+    /** Tell the UI about the interlock now, before any verdict: a restored latch is BLOCK already. */
+    private fun announceLatch(g: VerdictV2Gate, where: String) {
+        val (reason, since) = g.latchDetail()
+        listener.onLatchState(g.isLatched(), g.latchWasRestored(), g.isLatchUnknown(), reason)
+        if (g.isLatched()) {
+            cancelExpiry()
+            listener.onBanner(
+                VoipBanner(
+                    VoipBannerLevel.RED, "Server action: BLOCK",
+                    "interlock latched" + (if (g.latchWasRestored()) " (restored after reconnect)" else "") +
+                        (reason?.let { ", reason=$it" } ?: "") + (since?.let { ", since_seq=$it" } ?: "") +
+                        ", awaiting fresh audio"
+                )
+            )
+            testLog("latch_active via=$where restored=${g.latchWasRestored()}")
+        } else if (g.isLatchUnknown()) {
+            listener.onBanner(
+                VoipBanner(VoipBannerLevel.NEUTRAL, "Interlock state unknown", "UNASSESSED until the server states it")
+            )
+            testLog("latch_unknown via=$where")
         }
     }
 

@@ -1,6 +1,7 @@
 package com.vericall.voip
 
 import com.vericall.audio.ScoringWireAdapter
+import com.vericall.audio.ScoringWireAdapter.LatchInfo
 import com.vericall.audio.ScoringWireAdapter.V2Verdict
 import java.util.UUID
 
@@ -25,10 +26,18 @@ data class V2Decision(
  * unknowable. Verdicts from an older epoch are late and discarded.
  */
 class VerdictV2Gate(private val expectedPeerId: String?, private val newId: () -> String = { UUID.randomUUID().toString() }) {
+    /** Current scorer connection's session id; null while a reconnect is pending. */
     private var sessionId: String? = null
+    /** The call's session id. Constant across reconnects; a different id is a different call. */
+    private var callSessionId: String? = null
     private var epoch = 1L
     private var lastSeq = 0L
     private var latched = false
+    private var latchRestored = false
+    private var latchReason: String? = null
+    private var latchSinceSeq: Long? = null
+    /** Latch state was absent/malformed in the ack or a control reply: nothing authorizes until a verdict says. */
+    private var latchUnknown = false
     private var last: V2Verdict? = null
     /** localReceiptMs - issuedAtMs: maps the server's expires_at_ms onto the local clock. */
     private var offsetMs = 0L
@@ -41,24 +50,58 @@ class VerdictV2Gate(private val expectedPeerId: String?, private val newId: () -
 
     @Synchronized fun currentEpoch() = epoch
     @Synchronized fun isLatched() = latched
+    @Synchronized fun isLatchUnknown() = latchUnknown
+    @Synchronized fun latchWasRestored() = latchRestored
+
+    /** What the server will do with no usable evidence: BLOCK when latched, UNASSESSED otherwise. */
+    @Synchronized
+    fun effectiveAction(): ScoringWireAdapter.Action =
+        if (latched) ScoringWireAdapter.Action.BLOCK else ScoringWireAdapter.Action.UNASSESSED
+    @Synchronized fun latchDetail(): Pair<String?, Long?> = latchReason to latchSinceSeq
     @Synchronized fun resetPending() = inFlight != null
     @Synchronized fun lastVerdict(): V2Verdict? = last
 
     /** Drop the last verdict (unparsable or hostile input must not leave one authorizing). */
     @Synchronized fun revoke() { last = null }
 
-    /** New scorer session (first connect or reconnect): everything earlier is gone. */
+    /**
+     * A scorer connection was acknowledged. [latch] is the ack's latch state.
+     * Same call (same id, i.e. a reconnect): a latch seen earlier stays, even if
+     * this ack says "not latched" (a restarted server forgets). Different id: a
+     * different call, nothing carries over. A restored latch is BLOCK from this
+     * moment, before any verdict or fresh audio.
+     */
     @Synchronized
-    fun bindSession(id: String?, ackEpoch: Long?) {
+    fun bindSession(id: String?, ackEpoch: Long?, latch: LatchInfo) {
+        if (callSessionId != id) clearLatch()
+        callSessionId = id
         sessionId = id
         epoch = ackEpoch ?: 1L
         lastSeq = 0
-        latched = false
+        latchUnknown = false
+        observeLatch(latch)
         last = null
         inFlight = null
         queuedReason = null
         awaitingResync = false
         reissueCount = 0
+    }
+
+    private fun clearLatch() {
+        latched = false; latchRestored = false; latchReason = null; latchSinceSeq = null; latchUnknown = false
+    }
+
+    /** Latch can only be set or marked unknown here, never cleared. */
+    private fun observeLatch(info: LatchInfo) {
+        when (info) {
+            is LatchInfo.Known -> if (info.active) {
+                latched = true
+                latchRestored = latchRestored || info.restored
+                latchReason = latchReason ?: info.reason
+                latchSinceSeq = latchSinceSeq ?: info.sinceSeq
+            }
+            LatchInfo.Unknown -> latchUnknown = true
+        }
     }
 
     /** Reconnect observed: nothing authorizes until a fresh verdict, and a reset is owed on the new session. */
@@ -95,9 +138,10 @@ class VerdictV2Gate(private val expectedPeerId: String?, private val newId: () -
 
     /** Ack for our reset: adopt the new epoch. Returns a queued reset to send next, if any. */
     @Synchronized
-    fun onResetAck(eventId: String?, ackEpoch: Long): ResetCommand? {
+    fun onResetAck(eventId: String?, ackEpoch: Long, latch: LatchInfo? = null): ResetCommand? {
         val cmd = inFlight ?: return null
         if (eventId != null && eventId != cmd.eventId) return null
+        latch?.let { observeLatch(it) } // a reset never clears a latch; it can only reveal one
         epoch = ackEpoch
         inFlight = null
         awaitingResync = false
@@ -124,7 +168,8 @@ class VerdictV2Gate(private val expectedPeerId: String?, private val newId: () -
 
     /** policy_state after a resync. Returns a corrected reset to re-send, if one is still needed. */
     @Synchronized
-    fun onPolicyState(stateEpoch: Long): ResetCommand? {
+    fun onPolicyState(stateEpoch: Long, latch: LatchInfo? = null): ResetCommand? {
+        latch?.let { observeLatch(it) }
         if (!awaitingResync) return null
         awaitingResync = false
         val cmd = inFlight ?: return null
@@ -154,7 +199,12 @@ class VerdictV2Gate(private val expectedPeerId: String?, private val newId: () -
         if (v.seq <= lastSeq) return no(InvalidationReason.DUPLICATE_OR_LATE)
         lastSeq = v.seq
         offsetMs = localNowMs - v.issuedAtMs
-        if (v.policy.latchActive || v.policy.interlockActive) latched = true
+        if (v.policy.latchActive || v.policy.interlockActive) {
+            latched = true
+            latchSinceSeq = latchSinceSeq ?: v.policy.latchSinceSeq
+        } else {
+            latchUnknown = false // a well-formed verdict carries the latch; it is inactive and nothing latched it
+        }
         last = v
         return V2Decision(true, null, v, authorizedAt(localNowMs))
     }
@@ -167,7 +217,7 @@ class VerdictV2Gate(private val expectedPeerId: String?, private val newId: () -
     @Synchronized
     fun authorizedAt(localNowMs: Long): Boolean {
         val v = last ?: return false
-        if (inFlight != null || latched || sessionId == null) return false
+        if (inFlight != null || latched || latchUnknown || sessionId == null) return false
         if (v.epoch != epoch) return false
         val exp = v.expiresAtMs
         if (v.mode == "live" && (exp == null || localNowMs >= exp + offsetMs)) return false

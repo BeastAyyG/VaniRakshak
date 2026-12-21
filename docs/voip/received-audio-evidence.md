@@ -92,3 +92,21 @@ only B knows which source fed the window. Server-side gap/loss detection is out 
 
 Real calls, devices, microphone, receiver playback, relay/TURN behavior, a live round trip against A's v2 server,
 JNI tap. Tests are synthetic JVM tests (`RemoteAudioProvenanceTest`, `VerdictV2ContractTest`).
+
+## Reconnect and latch (F5, A commit 1eb9996)
+
+- **Session id = call identity.** `VoipCallManager.scorerSessionId(callId, userId)` gives
+  `vc-<callId>-<user>`. `VaniStreamingClient` (v2) reuses it on every reconnect and never
+  rotates it; a new call has a new call id and so a new, unlatched session. An ack that echoes a
+  different id is refused (fail closed) and never adopted.
+- **Ack.** `session_ack.latch` (`active`, `restored`, `reason`, `since_seq`) and `session_ack.policy`
+  are parsed. Either source saying latched, or a BLOCK action with no evidence, means latched.
+  `VerdictV2Gate.bindSession` sets a restored latch as sticky BLOCK before any verdict or audio and
+  the manager shows a RED "BLOCK, restored after reconnect, awaiting fresh audio" banner at once.
+  `policy_state` and `evidence_reset_ack` (`latch_restored`, `policy.latch`, `interlock_active`) are parsed too.
+- **Sticky.** A reset never clears a latch; a reconnect of the same call keeps a latch seen earlier even
+  if the new ack says not latched (for example after a server restart); only a different session id
+  starts clean. There is still no release channel (A: no authoritative resolution in r1).
+- **Fail closed.** A missing or malformed latch/policy in an ack or control reply makes the latch
+  state unknown: nothing authorizes (UNASSESSED) until a well-formed verdict, which always carries
+  `policy.latch`, states it.

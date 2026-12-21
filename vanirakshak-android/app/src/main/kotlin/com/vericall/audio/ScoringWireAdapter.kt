@@ -1,5 +1,6 @@
 package com.vericall.audio
 
+import org.json.JSONArray
 import org.json.JSONObject
 
 /**
@@ -32,6 +33,24 @@ object ScoringWireAdapter {
         val interlockActive: Boolean
     )
 
+    /**
+     * Latch/interlock state as told by the server outside a verdict (ack, resync,
+     * reset ack). Unknown = absent or malformed: callers must fail closed.
+     */
+    sealed class LatchInfo {
+        object Unknown : LatchInfo()
+        data class Known(val active: Boolean, val restored: Boolean, val reason: String?, val sinceSeq: Long?) : LatchInfo()
+    }
+
+    data class PolicySummary(
+        val action: Action,
+        val latchActive: Boolean,
+        val latchReason: String?,
+        val latchSinceSeq: Long?,
+        val interlockActive: Boolean,
+        val reasons: List<String>
+    )
+
     data class V2Verdict(
         val raw: JSONObject,
         val sessionId: String,
@@ -51,14 +70,21 @@ object ScoringWireAdapter {
         /** session_ack. verdictSchema is null for a v1 server (old server). */
         data class Ack(
             val sessionId: String?, val verdictSchema: Int?, val contractRevision: String?,
-            val epoch: Long?, val requiredSampleRate: Int?
+            val epoch: Long?, val requiredSampleRate: Int?,
+            /** F5: a latch restored for this session_id, or Unknown when absent/malformed. */
+            val latch: LatchInfo = LatchInfo.Unknown,
+            val freshWindowRequired: Boolean? = null
         ) : Event()
         data class Verdict(val verdict: V2Verdict) : Event()
         data class LegacyVerdict(val raw: JSONObject) : Event()
         data class ResetAck(
-            val eventId: String?, val epoch: Long, val freshWindowRequired: Boolean, val action: Action?
+            val eventId: String?, val epoch: Long, val freshWindowRequired: Boolean, val action: Action?,
+            val latch: LatchInfo = LatchInfo.Unknown
         ) : Event()
-        data class PolicyState(val epoch: Long, val lastSeq: Long, val freshWindowRequired: Boolean, val action: Action?) : Event()
+        data class PolicyState(
+            val epoch: Long, val lastSeq: Long, val freshWindowRequired: Boolean, val action: Action?,
+            val latch: LatchInfo = LatchInfo.Unknown
+        ) : Event()
         data class Rejected(val reason: String, val eventId: String?, val epoch: Long?) : Event()
         data class Error(val code: String, val field: String?, val detail: String?) : Event()
         object SessionClosed : Event()
@@ -167,21 +193,23 @@ object ScoringWireAdapter {
                 intLike(json.opt("verdict_schema"))?.toInt(),
                 json.opt("contract_revision") as? String,
                 intLike(json.opt("epoch")),
-                intLike(json.opt("required_sample_rate"))?.toInt()
+                intLike(json.opt("required_sample_rate"))?.toInt(),
+                latchInfo(json),
+                json.opt("fresh_window_required") as? Boolean
             )
             "verdict" -> parseV2(json)
             "evidence_reset_ack" -> try {
                 Event.ResetAck(
                     json.opt("event_id") as? String, req(intLike(json.opt("epoch")), "epoch"),
                     json.opt("fresh_window_required") as? Boolean ?: throw Bad("fresh_window_required"),
-                    actionOrNull(json.optJSONObject("policy"))
+                    actionOrNull(json.optJSONObject("policy")), latchInfo(json)
                 )
             } catch (b: Bad) { Event.Malformed("malformed_evidence_reset_ack:${b.field}") }
             "policy_state" -> try {
                 Event.PolicyState(
                     req(intLike(json.opt("epoch")), "epoch"), req(intLike(json.opt("last_seq")), "last_seq"),
                     json.opt("fresh_window_required") as? Boolean ?: throw Bad("fresh_window_required"),
-                    actionOrNull(json.optJSONObject("policy"))
+                    actionOrNull(json.optJSONObject("policy")), latchInfo(json)
                 )
             } catch (b: Bad) { Event.Malformed("malformed_policy_state:${b.field}") }
             "event_rejected" -> Event.Rejected(
@@ -228,6 +256,58 @@ object ScoringWireAdapter {
             }
             else -> throw Bad(k)
         }
+
+    /** Policy block of an ack / policy_state / evidence_reset_ack, or null if absent or malformed. */
+    private fun policySummary(p: Any?): PolicySummary? {
+        val o = p as? JSONObject ?: return null
+        return try {
+            val action = actionOf(o.opt("action") as? String) ?: return null
+            val latch = obj(o, "latch")
+            val reasons = (o.opt("reasons") as? JSONArray) ?: return null
+            PolicySummary(
+                action, bool(latch, "active"), strOrNull(latch, "reason"), longOrNull(latch, "since_seq"),
+                bool(o, "interlock_active"), (0 until reasons.length()).map { reasons.optString(it) }
+            )
+        } catch (b: Bad) { null }
+    }
+
+    /**
+     * Latch state from `latch` (session_ack) and/or `policy` (+ top-level
+     * `latch_restored`). Fail closed: a present-but-malformed field, or no
+     * usable source at all, is Unknown. If either source says latched, it is.
+     * A BLOCK action outside a verdict means "latched" (nothing else yields it).
+     */
+    private fun latchInfo(json: JSONObject): LatchInfo {
+        var fromLatch: LatchInfo.Known? = null
+        val raw = json.opt("latch")
+        if (raw === JSONObject.NULL) return LatchInfo.Unknown
+        if (raw != null) {
+            val o = raw as? JSONObject ?: return LatchInfo.Unknown
+            fromLatch = try {
+                LatchInfo.Known(bool(o, "active"), bool(o, "restored"), strOrNull(o, "reason"), longOrNull(o, "since_seq"))
+            } catch (b: Bad) { return LatchInfo.Unknown }
+        }
+        val pol = policySummary(json.opt("policy"))
+        if (json.has("policy") && pol == null) return LatchInfo.Unknown
+        val restoredTop = json.opt("latch_restored")
+        if (restoredTop != null && restoredTop !is Boolean) return LatchInfo.Unknown
+        val fromPolicy = pol?.let {
+            LatchInfo.Known(
+                it.latchActive || it.interlockActive || it.action == Action.BLOCK,
+                (restoredTop as? Boolean) ?: it.reasons.contains("latch_restored"),
+                it.latchReason, it.latchSinceSeq
+            )
+        }
+        return when {
+            fromLatch == null && fromPolicy == null -> LatchInfo.Unknown
+            fromLatch == null -> fromPolicy!!
+            fromPolicy == null -> fromLatch
+            else -> LatchInfo.Known(
+                fromLatch.active || fromPolicy.active, fromLatch.restored || fromPolicy.restored,
+                fromLatch.reason ?: fromPolicy.reason, fromLatch.sinceSeq ?: fromPolicy.sinceSeq
+            )
+        }
+    }
 
     private fun actionOf(s: String?): Action? = Action.values().firstOrNull { it.name == s }
     private fun actionOrNull(policy: JSONObject?): Action? = actionOf(policy?.opt("action") as? String)
