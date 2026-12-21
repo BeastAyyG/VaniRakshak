@@ -194,6 +194,10 @@ def parse_verdict(d: Any) -> Optional[Verdict]:
         return None
     if d.get("schema_version") == 2:
         try:
+            # Only the revision this SDK implements may authorize anything.
+            rev = d["contract_revision"]
+            if not isinstance(rev, str) or rev != _v2.CONTRACT_REVISION:
+                raise ValueError("contract_revision")
             legacy = d["legacy"]
             for k in ("acoustic", "identity", "policy", "freshness"):
                 if not isinstance(d[k], dict):

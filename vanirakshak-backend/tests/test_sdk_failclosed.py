@@ -179,3 +179,22 @@ def test_build_policy_invalid_numeric_input_keeps_escalations_and_latch() -> Non
     assert _pol(legacy_tier="CHALLENGE", risk_score=math.inf)["action"] == "CHALLENGE"
     assert _pol(risk_score=math.nan, latched=True, latch_reason="x", latch_since_seq=1,
                 interlock_active=True)["action"] == "BLOCK"
+
+
+# H-F8: contract_revision ---------------------------------------------------
+
+@pytest.mark.parametrize("rev", ["verdict-v9", "verdict-v2.r2", "verdict-v2", "VERDICT-V2.R1", "", " verdict-v2.r1",
+                                 _DROP, None, 1, 2.0, True, ["verdict-v2.r1"], {"rev": "verdict-v2.r1"}],
+                         ids=lambda r: "DROP" if r is _DROP else repr(r))
+def test_wrong_missing_or_mistyped_revision_fails_closed(rev) -> None:
+    e = env(contract_revision=rev)
+    assert e["policy"]["action"] == "ALLOW" and e["policy"]["authorizes"] is True   # otherwise fully ALLOW-looking
+    v = parse_verdict(e)
+    assert v is not None and v.parse_error in ("malformed_v2_verdict:ValueError", "malformed_v2_verdict:KeyError")
+    assert v.envelope is None and v.action == "UNASSESSED"
+    assert v.authorized(NOW) is False and v.authorized() is False
+
+
+def test_current_revision_control_still_authorizes() -> None:
+    assert ENV["contract_revision"] == v2.CONTRACT_REVISION
+    assert parse_verdict(env()).authorized(NOW) is True
