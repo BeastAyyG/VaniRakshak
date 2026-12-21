@@ -387,8 +387,10 @@ def build_policy(*, legacy_tier: str, risk_score: float, override: Optional[str]
     * a latched BLOCK persists regardless of the current window;
     * ties between evidence sources resolve to the more severe action.
     """
-    window_action = legacy_tier if legacy_tier in _SEVERITY else "UNASSESSED"
-    if window_action == "ALLOW" and acoustic_status != "available":
+    tier_ok = isinstance(legacy_tier, str) and legacy_tier in _SEVERITY
+    inputs_ok = tier_ok and finite(risk_score)
+    window_action = legacy_tier if tier_ok else "UNASSESSED"
+    if (window_action == "ALLOW" and (acoustic_status != "available" or not inputs_ok)) or not tier_ok:
         window_action = "UNASSESSED"
     floor_hit = (acoustic_challenge_at is not None and acoustic_status == "available"
                  and finite(acoustic_score) and float(acoustic_score) >= float(acoustic_challenge_at))
@@ -400,6 +402,8 @@ def build_policy(*, legacy_tier: str, risk_score: float, override: Optional[str]
         reasons.append(_OVERRIDE_REASON.get(override, override))
     if latched:
         reasons.append("latched_block")
+    if not inputs_ok:
+        reasons.append("invalid_policy_input")
     if floor_hit:
         reasons.append("acoustic_suspicion_floor")
     if acoustic_status != "available":

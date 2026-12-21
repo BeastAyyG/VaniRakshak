@@ -12,6 +12,7 @@ verdict never carries acoustic evidence; :attr:`Verdict.acoustic` then reports
 from __future__ import annotations
 
 import json
+import math
 import time
 import uuid
 from dataclasses import dataclass
@@ -106,40 +107,75 @@ class Verdict:
     @property
     def policy(self) -> dict:
         if self.envelope is not None:
-            return self.envelope["policy"]
-        # Legacy: the fused tier is the only action the server gave.
-        return {"action": self.tier if self.tier in ("ALLOW", "CHALLENGE", "BLOCK") else "UNASSESSED",
-                "authorizes": False, "interlock_active": self.interlock_active, "basis": "legacy_tier"}
+            p = self.envelope.get("policy") if isinstance(self.envelope, dict) else None
+            return p if isinstance(p, dict) else {}
+        # Legacy flat verdict: it carries no acoustic evidence, so ALLOW is
+        # never exposed as an action (diagnostics stay in ``tier``/``risk``).
+        tier = self.tier if isinstance(self.tier, str) else None
+        return {"action": tier if tier in ("CHALLENGE", "BLOCK") else "UNASSESSED",
+                "authorizes": False, "interlock_active": self.interlock_active is True, "basis": "legacy_tier"}
 
     @property
     def action(self) -> str:
         if self.parse_error:
             return "UNASSESSED"
-        a = self.policy["action"]
-        return "BLOCK" if (self.interlock_active and a != "BLOCK") else a
+        p = self.policy
+        a = p.get("action")
+        if not isinstance(a, str) or a not in _v2.ACTIONS:
+            a = "UNASSESSED"
+        latch = p.get("latch")
+        latched = not (isinstance(latch, dict) and latch.get("active") is False)  # unknown counts as latched
+        if self.envelope is None:
+            latched = False
+        if self.interlock_active is not False or (self.envelope is not None and latched):
+            return "BLOCK"
+        return a
 
     def is_expired(self, now_ms: Optional[int] = None) -> bool:
-        """True once a live verdict is past ``freshness.expires_at_ms``. Legacy
-        and malformed verdicts carry no expiry and are treated as expired."""
-        if self.envelope is None:
+        """True once a live verdict is past ``freshness.expires_at_ms``. Legacy,
+        malformed, non-numeric or non-finite expiry is treated as expired; only
+        a ``batch`` verdict may have a null expiry. Never raises."""
+        if not isinstance(self.envelope, dict):
             return True
-        exp = self.envelope.get("freshness", {}).get("expires_at_ms")
+        fr = self.envelope.get("freshness")
+        if not isinstance(fr, dict):
+            return True
+        exp = fr.get("expires_at_ms")
         if exp is None:  # batch verdicts do not expire
-            return self.envelope.get("freshness", {}).get("mode") != "batch"
-        return int(now_ms if now_ms is not None else time.time() * 1000) >= int(exp)
+            return fr.get("mode") != "batch"
+        if not _real_number(exp):
+            return True
+        now = time.time() * 1000 if now_ms is None else now_ms
+        if not _real_number(now):
+            return True
+        return float(now) >= float(exp)
 
     def authorized(self, now_ms: Optional[int] = None) -> bool:
         """Fail-closed: True only for a fresh v2 verdict whose policy action is
         ALLOW, acoustic status is ``available`` and no latch/interlock is
-        active. Legacy, malformed, expired or missing evidence is never
-        authorized."""
-        if self.envelope is None or self.parse_error:
+        active. Every field is type-checked here, independently of
+        :func:`parse_verdict`; legacy, malformed, expired or missing evidence
+        is never authorized. Never raises."""
+        try:
+            env = self.envelope
+            if not isinstance(env, dict) or self.parse_error or self.schema_version != 2:
+                return False
+            p, ac = env.get("policy"), env.get("acoustic")
+            if not isinstance(p, dict) or not isinstance(ac, dict):
+                return False
+            latch = p.get("latch")
+            return bool(
+                p.get("action") == "ALLOW" and p.get("authorizes") is True
+                and ac.get("status") == "available"
+                and isinstance(latch, dict) and latch.get("active") is False
+                and p.get("interlock_active") is False and self.interlock_active is False
+                and not self.is_expired(now_ms))
+        except Exception:  # noqa: BLE001 - malformed input must never authorize or raise
             return False
-        p = self.policy
-        return bool(p.get("authorizes") is True and p.get("action") == "ALLOW"
-                    and self.acoustic.get("status") == "available"
-                    and not p.get("latch", {}).get("active") and not self.interlock_active
-                    and not self.is_expired(now_ms))
+
+
+def _real_number(x: Any) -> bool:
+    return isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(float(x))
 
 
 def _failed_closed(reason: str) -> Verdict:
@@ -164,11 +200,18 @@ def parse_verdict(d: Any) -> Optional[Verdict]:
                     raise TypeError(k)
             if d["policy"]["action"] not in _v2.ACTIONS or d["acoustic"]["status"] not in _v2.ACOUSTIC_STATUSES:
                 raise ValueError("unknown enum")
+            # Interlock and latch state must be affirmatively present and
+            # well-typed; absence is never read as "inactive".
+            pol = d["policy"]
+            if not isinstance(pol["interlock_active"], bool):
+                raise TypeError("interlock_active")
+            if not isinstance(pol["latch"], dict) or not isinstance(pol["latch"]["active"], bool):
+                raise TypeError("latch")
             return Verdict(
                 risk=float(legacy["risk_score"]), tier=str(legacy["tier"]), p_spoof=float(legacy["p_spoof"]),
                 receipt_hash=str(d.get("receipt_hash", "")),
                 trigger_challenge=d.get("challenge") is not None,
-                interlock_active=bool(d["policy"].get("interlock_active", False)),
+                interlock_active=pol["interlock_active"],
                 metrics=dict(legacy.get("metrics") or {}), challenge=d.get("challenge"),
                 schema_version=2, envelope=d,
             )
