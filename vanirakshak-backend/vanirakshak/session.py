@@ -155,6 +155,7 @@ class CallSession:
         self._latch_reason: Optional[str] = None
         self._latch_since_seq: Optional[int] = None
         self._latch_restored = False
+        self._latch_released = False
         self._latch_registry = latch_registry
         if latch_registry is not None:
             prior = latch_registry.get(session_id)
@@ -165,6 +166,8 @@ class CallSession:
                 self._latch_reason = prior["reason"]
                 self._latch_since_seq = prior["since_seq"]
                 self._latch_restored = True
+            elif latch_registry.get_release(session_id) is not None:
+                self._latch_released = True   # an operator released this call earlier
         self._last_env: Optional[dict] = None
         self.gate = v2.EventGate(peer_id=(context.target.peer_id if context.target else None), epoch=self._epoch)
 
@@ -204,7 +207,8 @@ class CallSession:
         else:
             policy = v2.idle_policy(latched=self._blocked, latch_reason=self._latch_reason,
                                     latch_since_seq=self._latch_since_seq,
-                                    latch_restored=self._latch_restored)
+                                    latch_restored=self._latch_restored,
+                                    latch_released=self._latch_released)
         return {
             "type": "policy_state",
             "schema_version": v2.SCHEMA_VERSION,
@@ -216,6 +220,16 @@ class CallSession:
             "latch_restored": self._latch_restored and self._blocked,
             "policy": policy,
         }
+
+    def apply_release(self) -> None:
+        """Called only by the server after the registry released this call's
+        latch (the authenticated release path). No model result calls this."""
+        self._blocked = False
+        self._latch_reason = None
+        self._latch_since_seq = None
+        self._latch_restored = False
+        self._latch_released = True
+        self._last_env = None   # the next policy_state/verdict is rebuilt, not reused
 
     @property
     def blocked(self) -> bool:
@@ -323,6 +337,7 @@ class CallSession:
             if not self._blocked:
                 self._latch_reason = decision.override or "tier_block"
                 self._latch_since_seq = self._seq + 1
+                self._latch_released = False
                 if self._latch_registry is not None:
                     self._latch_registry.set_if_absent(self.session_id, self._latch_reason, self._latch_since_seq)
             self._blocked = True
@@ -396,7 +411,7 @@ class CallSession:
             legacy_tier=decision.tier, risk_score=decision.risk, override=decision.override,
             acoustic_status=acoustic["status"], latched=self._blocked, latch_reason=self._latch_reason,
             latch_since_seq=self._latch_since_seq, interlock_active=self._blocked,
-            latch_restored=self._latch_restored,
+            latch_restored=self._latch_restored, latch_released=self._latch_released,
             challenge_open=self._active_challenge is not None,
             acoustic_score=acoustic["score"], acoustic_challenge_at=v2.acoustic_challenge_at_from_env(),
         )
@@ -536,6 +551,12 @@ class CallSession:
             self._challenge_passed = True
         else:
             # failed challenge => escalate to BLOCK
+            if not self._blocked and self._latch_registry is not None:
+                # Make this latch durable like any other (it was memory-only).
+                self._latch_reason = "challenge_failed"
+                self._latch_since_seq = self._seq + 1
+                self._latch_released = False
+                self._latch_registry.set_if_absent(self.session_id, self._latch_reason, self._latch_since_seq)
             self._blocked = True
         self._active_challenge = None
         self._challenge_windows = []

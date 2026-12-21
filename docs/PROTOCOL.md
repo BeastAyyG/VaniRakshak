@@ -400,7 +400,7 @@ alert payload it already received.
 | `VR_PORT` | `8000` | Backend listen port |
 | `VR_HOST` | `127.0.0.1` | Backend bind host |
 | `VR_CORS_ORIGINS` | `http://localhost:3001,http://127.0.0.1:3001` | Browser origins allowed by CORS |
-| `VR_API_KEYS` | *(unset)* | **Enables authentication.** Comma-separated `key_id:secret[:scopes[:users]]`. `scopes` is `\|`-separated from `stream`, `analyze`, `enroll`, `audit`, or `*`; it defaults to `stream\|enroll\|analyze` — **`audit` is deliberately excluded**, since that chain records who was scored and when. `users` is a `\|`-separated allowlist of `user_id` values the key may enroll or claim, or `*`. **Unset means every route is open** and the server logs a warning at startup. |
+| `VR_API_KEYS` | *(unset)* | **Enables authentication.** Comma-separated `key_id:secret[:scopes[:users]]`. `scopes` is `\|`-separated from `stream`, `analyze`, `enroll`, `audit`, `release` (never implied by `*`; releases one session's BLOCK latch), or `*`; it defaults to `stream\|enroll\|analyze` — **`audit` is deliberately excluded**, since that chain records who was scored and when. `users` is a `\|`-separated allowlist of `user_id` values the key may enroll or claim, or `*`. **Unset means every route is open** and the server logs a warning at startup. |
 | `VR_REQUIRE_AUTH` | `0` | `1` makes the server refuse to start when `VR_API_KEYS` is empty, instead of running open. Set this in any deployment. |
 | `VR_RATE_LIMIT_ANALYZE` | `60` | Per-key requests/minute for `/analyze`, `/analyze/audio` and `/verify-speaker`; `0` disables. In-process only — it does not coordinate across workers. |
 | `VR_RATE_LIMIT_ENROLL` | `10` | Per-key requests/minute for `POST /v1/enroll`; tighter than analyze because it writes a voiceprint. `0` disables. |
@@ -439,6 +439,9 @@ alert payload it already received.
 | `VR_MODEL_PATH` | `ml/checkpoints/best_model.pt` | Overrides the checkpoint `ml_bridge.py` loads for `target_speaker` / `POST /v1/verify-speaker` |
 | `VR_AUDIT_PATH` | `data/audit_log.jsonl` | Durable JSONL file for the hash-chained audit log, reloaded and re-verified on restart; empty disables persistence (in-memory ring only) |
 | `VR_AUDIT_MAX_EVENTS` | `10000` | Cap on the in-memory audit ring (the file keeps the full record) |
+| `VR_LATCH_STORE_PATH` | `data/latch_store.sqlite` | SQLite file for BLOCK latches so they survive a restart (section 10.6); `off` = memory only. Gitignored runtime state |
+| `VR_LATCH_MAX_ENTRIES` | `10000` | Cap on stored latch records (released ones are evicted first) |
+| `VR_ALLOW_UNAUTHENTICATED_RELEASE` | `0` | `1` lets the latch-release route run with auth disabled. Local development only |
 | `VR_ENROL_STORE_PATH` | *(unset — in memory)* | Directory for the persistent, encrypted enrolment store (docs/15 N4). Unset: enrolments are lost on restart |
 | `VR_ENROL_STORE_KEY` | *(unset)* | 32-byte key, base64 or hex, sealing each record with AES-256-GCM. Required when `VR_ENROL_STORE_PATH` is set; the server refuses to start without it |
 | `VR_ASV_COHORT_DIR` | `data/other_speakers` | Non-target speakers (16-bit mono WAVs, up to 20 used) for per-user ASV calibration at enrolment (docs/14 W5). Missing or fewer than 5 clips: the enrolment falls back to the anchor's calibration and records that in its QA summary |
@@ -602,8 +605,9 @@ Those must not be inferred from `policy`, `identity` or `legacy.tier`.
   boundary is approved on dev data. (A03)
 * **Latch.** After the first BLOCK window the action stays `BLOCK`
   (`policy.latch.active`) for the rest of the session, whatever later windows
-  say. There is no authoritative-resolution channel in this revision, so
-  `latch.resolution` is always null. `interlock_active` mirrors the latch. (A07)
+  say. Only the server-side authenticated release call (section 10.6) can clear
+  it. `latch.resolution` is always null (r1 schema); a release shows as the
+  reason string `latch_released`. `interlock_active` mirrors the latch. (A07)
 * **Expiry.** A live verdict authorizes nothing at or after `expires_at_ms`. A
   client that has received no verdict within `ttl_ms` treats the call as
   `UNASSESSED`.
@@ -654,10 +658,46 @@ scored.
   call and generate a new one only for a new call. A client that rotates the id on
   reconnect gets an unlatched session and defeats the interlock, so a rotated id
   must be treated as a new call, never as a continuation.
-  Limits: the registry is in memory (a server restart forgets it), bounded to
-  10 000 calls (oldest dropped first), v1 sessions neither write nor read it (v1
-  clients share ids such as `sdk-stream`), and there is still no authoritative
-  resolution channel to release a latch.
+  v1 sessions neither write nor read the registry (v1 clients share ids such as
+  `sdk-stream`).
+* **Durable latches.** The registry is stored in SQLite (`VR_LATCH_STORE_PATH`,
+  default `data/latch_store.sqlite`, gitignored; `off` = memory only, not for a
+  deployment). Each latch is committed (WAL, `synchronous=FULL`) before the
+  verdict that reports it, so a server restart or crash keeps it: the same
+  `session_id` reconnects as `BLOCK` with `latch_restored`. The store has a
+  schema version; a newer or unknown version is treated as unreadable.
+  Bounded to `VR_LATCH_MAX_ENTRIES` (10 000): released records are evicted
+  first, and dropping an active latch is logged at ERROR.
+  **Fail closed.** If the store cannot be opened, read or written, the server
+  still starts, logs the problem, moves an unreadable file to
+  `<path>.corrupt-<time>`, and marks the registry *degraded* (persistently, in
+  the new store). While degraded, every v2 `session_id` with no record is
+  `BLOCK`-latched with reason `latch_store_unreadable` (or
+  `latch_store_write_failed` if a write failed at run time), never clean.
+  Operators clear individual ids with the release call below.
+* **Authoritative release.** `POST /v1/sessions/{session_id}/latch/release`
+  with `{"reason": "<3-500 chars>"}` clears the latch of that one `session_id`
+  and nothing else. It is server-side only: it needs an API key whose scopes
+  list `release` explicitly (`*` does not include it; `VR_API_KEYS` entry
+  `key_id:secret:release`). With auth disabled it is refused (403) unless
+  `VR_ALLOW_UNAUTHENTICATED_RELEASE=1` is set (local development only; the actor
+  is then `dev-unauthenticated`). Responses: 200 `{"released":true,...,
+  "audit_receipt"}`, 401/403 auth, 422 missing or short reason, 404 no active
+  latch for that id, 500 the release could not be stored (the latch is
+  unchanged). Each release appends an audit-chain event (`tier`
+  `LATCH_RELEASE`, `caller_id` = key id) whose `verdict` holds exactly
+  `event`, `released_by`, `reason`, `released_at_ms`, `session_id`: no audio,
+  no personal data, no credential.
+  No client message (`evidence_reset`, `resync`, anything else), no model score
+  and no run of clean windows can release a latch; only this call.
+  After a release the next `policy_state`, `session_ack` and verdict for that
+  `session_id` carry the reason string `latch_released` and
+  `policy.latch.active` false; a live session drops back to
+  `fresh_window_required`. `policy.latch.resolution` stays `null`
+  (verdict-v2.r1 is unchanged, and there is no new wire field). If the call
+  produces a new BLOCK, it latches again.
+  Limits: memory-only mode (`off`) forgets latches on restart; a failed
+  challenge now latches durably with reason `challenge_failed`.
 
 The server cannot observe client-side mute or gaps; clients must send
 `evidence_reset`. Detecting dropped or substituted media on the server is
@@ -715,7 +755,8 @@ reset, expiry and resync. Each fixture is a list of steps (`evidence`, `gate`,
 * Acoustic score has no approved boundary or calibration; `label` stays null.
 * Action still comes from the legacy fused tier, whose weights include ASV and
   context. Separating the action from fused weights needs calibrated evidence.
-* No peer binding (`peer_verified: false`), no authoritative latch resolution,
-  no server-side gap/loss detection.
+* No peer binding (`peer_verified: false`), no server-side gap/loss detection.
+  Latch release is by API key only; there is no multi-party approval or
+  expiry of a latch.
 * The v1 path keeps its blank-claim anchor fallback and duplicate-session
   replacement until clients migrate.

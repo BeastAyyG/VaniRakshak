@@ -39,7 +39,9 @@ from typing import Dict, List, Optional, Tuple
 
 logger = logging.getLogger(__name__)
 
-ALL_SCOPES = ("stream", "analyze", "enroll", "audit")
+ALL_SCOPES = ("stream", "analyze", "enroll", "audit", "release")
+# Never granted by the ``*`` wildcard: releasing a BLOCK latch must be named.
+_EXPLICIT_ONLY_SCOPES = ("release",)
 _DEFAULT_SCOPES = ("stream", "analyze", "enroll")
 
 
@@ -51,6 +53,8 @@ class ApiKey:
     users: Tuple[str, ...]  # ("*",) means any
 
     def may(self, scope: str) -> bool:
+        if scope in _EXPLICIT_ONLY_SCOPES:
+            return scope in self.scopes
         return "*" in self.scopes or scope in self.scopes
 
     def may_act_as(self, user_id: str) -> bool:

@@ -18,6 +18,7 @@ LLR and is *not* a calibrated probability; the envelope says so.
 
 from __future__ import annotations
 
+import logging
 import math
 import os
 import re
@@ -25,6 +26,8 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Set, Tuple
 
 import numpy as np
+
+logger = logging.getLogger(__name__)
 
 CONTRACT_REVISION = "verdict-v2.r1"
 SCHEMA_VERSION = 2
@@ -378,7 +381,7 @@ def build_policy(*, legacy_tier: str, risk_score: float, override: Optional[str]
                  interlock_active: bool, challenge_open: bool,
                  acoustic_score: Optional[float] = None,
                  acoustic_challenge_at: Optional[float] = None,
-                 latch_restored: bool = False) -> dict:
+                 latch_restored: bool = False, latch_released: bool = False) -> dict:
     """Server action. No acoustic or identity number is thresholded here: the
     action comes from the legacy fused tier (provisional) plus three rules:
 
@@ -405,6 +408,8 @@ def build_policy(*, legacy_tier: str, risk_score: float, override: Optional[str]
         reasons.append("latched_block")
         if latch_restored:
             reasons.append("latch_restored")
+    if latch_released and not latched:
+        reasons.append("latch_released")
     if not inputs_ok:
         reasons.append("invalid_policy_input")
     if floor_hit:
@@ -439,14 +444,16 @@ def acoustic_challenge_at_from_env() -> Optional[float]:
 
 
 def idle_policy(*, latched: bool, latch_reason: Optional[str], latch_since_seq: Optional[int],
-                latch_restored: bool = False) -> dict:
+                latch_restored: bool = False, latch_released: bool = False) -> dict:
     """Policy when no current evidence exists (before first window, after a
     reset). Never ALLOW; a latch still holds."""
     return build_policy(legacy_tier="UNASSESSED", risk_score=0.0, override=None, acoustic_status="unavailable",
                         latched=latched, latch_reason=latch_reason, latch_since_seq=latch_since_seq,
-                        interlock_active=latched, challenge_open=False, latch_restored=latch_restored) | {
+                        interlock_active=latched, challenge_open=False, latch_restored=latch_restored,
+                        latch_released=latch_released) | {
         "reasons": ["no_current_evidence"] + (["latched_block"] if latched else []) +
-                   (["latch_restored"] if (latched and latch_restored) else [])}
+                   (["latch_restored"] if (latched and latch_restored) else []) +
+                   (["latch_released"] if (latch_released and not latched) else [])}
 
 
 # --------------------------------------------------------------------------
@@ -454,40 +461,125 @@ def idle_policy(*, latched: bool, latch_reason: Optional[str], latch_since_seq: 
 # --------------------------------------------------------------------------
 
 class LatchRegistry:
-    """Server-side memory of active BLOCK latches, keyed by ``session_id``.
+    """Server-side memory of BLOCK latches, keyed by ``session_id``.
 
     For schema-2 sessions ``session_id`` identifies the call across
     reconnects (it is unique among live sessions, and clients must reuse it
     for the whole call). A latch written here survives socket close, so a
-    reconnect cannot escape the interlock. Nothing here clears a latch: there
-    is no authoritative-resolution channel in this revision. In memory only: a
-    server restart forgets it. Bounded; when full the oldest entry is dropped.
+    reconnect cannot escape the interlock.
+
+    With a ``store`` (:class:`vanirakshak.latch_store.SqliteLatchStore`) every
+    change is committed before it is reported, and the registry is reloaded on
+    start, so a restart keeps the latch. Without one it is memory-only.
+
+    The only way to clear a latch is :meth:`release`, which the server calls
+    from an authenticated, audited path; no client message reaches it.
+
+    Fail closed: if the store was unreadable, or a write to it failed, the
+    registry is *degraded* and every session id it has no record of is treated
+    as latched (reason ``latch_store_unreadable`` / ``latch_store_write_failed``).
+
+    Bounded: when full, released records go first; only then is the oldest
+    active latch dropped, and that is logged at ERROR.
     """
 
-    def __init__(self, max_entries: int = 10_000) -> None:
+    def __init__(self, max_entries: int = 10_000, store: Any = None) -> None:
         import threading
         from collections import OrderedDict
         self._lock = threading.Lock()
         self._items: "OrderedDict[str, dict]" = OrderedDict()
         self.max_entries = max_entries
+        self._store = store
+        self._degraded: Optional[str] = None
+        if store is not None:
+            self._degraded = store.degraded_reason
+            for sid, rec in store.load():
+                self._items[sid] = rec
+            self._degraded = store.degraded_reason  # load() can degrade it
+            self._trim()
+
+    @property
+    def degraded(self) -> Optional[str]:
+        return self._degraded
 
     def get(self, session_id: str) -> Optional[dict]:
+        """The active latch for ``session_id`` or None. In degraded mode an id
+        with no record is latched, never clean."""
         with self._lock:
             rec = self._items.get(session_id)
-            return dict(rec) if rec is not None else None
+            if rec is None:
+                if self._degraded:
+                    return {"reason": self._degraded, "since_seq": None}
+                return None
+            if rec["state"] != "latched":
+                return None
+            return {"reason": rec["reason"], "since_seq": rec["since_seq"]}
+
+    def get_release(self, session_id: str) -> Optional[dict]:
+        with self._lock:
+            rec = self._items.get(session_id)
+            if rec is not None and rec["state"] == "released" and rec.get("release"):
+                return dict(rec["release"])
+            return None
 
     def set_if_absent(self, session_id: str, reason: Optional[str], since_seq: Optional[int]) -> None:
         with self._lock:
-            if session_id in self._items:
+            rec = self._items.get(session_id)
+            if rec is not None and rec["state"] == "latched":
                 return
-            self._items[session_id] = {"reason": reason, "since_seq": since_seq}
-            while len(self._items) > self.max_entries:
-                self._items.popitem(last=False)
+            self._items.pop(session_id, None)
+            self._items[session_id] = {"state": "latched", "reason": reason, "since_seq": since_seq,
+                                       "release": None}
+            if self._store is not None:
+                try:
+                    self._store.put_latch(session_id, reason, since_seq)
+                except Exception as e:  # keep the latch in memory and stop trusting "unknown = clean"
+                    logger.error("latch for %s could not be stored durably (%s); degrading to "
+                                 "fail-closed", session_id, e)
+                    self._degraded = self._degraded or "latch_store_write_failed"
+            self._trim()
+
+    def release(self, session_id: str, record: dict) -> Optional[dict]:
+        """Clear the latch for this one ``session_id``. Returns the cleared
+        latch, or None when it has none. Raises LatchStoreError (latch kept)
+        if the release cannot be made durable."""
+        with self._lock:
+            prior = self._get_active(session_id)
+            if prior is None:
+                return None
+            if self._store is not None:
+                self._store.put_release(session_id, record)   # raises -> memory untouched
+            self._items.pop(session_id, None)
+            self._items[session_id] = {"state": "released", "reason": None, "since_seq": None,
+                                       "release": dict(record)}
+            self._trim()
+            return prior
+
+    def _get_active(self, session_id: str) -> Optional[dict]:
+        rec = self._items.get(session_id)
+        if rec is None:
+            return {"reason": self._degraded, "since_seq": None} if self._degraded else None
+        if rec["state"] != "latched":
+            return None
+        return {"reason": rec["reason"], "since_seq": rec["since_seq"]}
+
+    def _trim(self) -> None:
+        while len(self._items) > self.max_entries:
+            victim = next((k for k, v in self._items.items() if v["state"] == "released"), None)
+            if victim is None:
+                victim = next(iter(self._items))
+                logger.error("latch registry full (%d): dropping the oldest ACTIVE latch %s",
+                             self.max_entries, victim)
+            self._items.pop(victim, None)
+            if self._store is not None:
+                try:
+                    self._store.delete(victim)
+                except Exception as e:
+                    logger.error("could not delete evicted latch %s from the store: %s", victim, e)
 
     def __len__(self) -> int:
         with self._lock:
-            return len(self._items)
-
+            return sum(1 for v in self._items.values() if v["state"] == "latched")
 
 # --------------------------------------------------------------------------
 # Envelope

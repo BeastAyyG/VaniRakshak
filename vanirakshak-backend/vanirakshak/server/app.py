@@ -17,6 +17,7 @@ import asyncio
 import hashlib
 import io
 import json
+import logging
 import os
 import time
 import uuid
@@ -32,6 +33,7 @@ from pydantic import BaseModel, Field
 
 from ..config import settings
 from ..session import CallSession, SessionContext
+from ..latch_store import LatchStoreError, SqliteLatchStore
 from .. import verdict_v2 as v2
 from ..privacy.audit import AuditLog
 from ..alerts import AlertDispatcher, build_alert_payload
@@ -60,7 +62,15 @@ app = FastAPI(
 SESSIONS: Dict[str, CallSession] = {}
 # BLOCK latches of schema-2 calls, keyed by session_id; survives socket close so a
 # reconnect with the same session_id cannot escape the interlock (docs/PROTOCOL.md 10.6).
-LATCHES = v2.LatchRegistry()
+LATCHES = v2.LatchRegistry(
+    max_entries=settings.latch.max_entries,
+    store=(None if settings.latch.store_path.strip().lower() in ("off", "none", "memory")
+           else SqliteLatchStore(settings.latch.store_path)),
+)
+if LATCHES.degraded:
+    logging.getLogger(__name__).error(
+        "LATCH STORE DEGRADED (%s): every v2 session without a record is treated as BLOCK-latched "
+        "until an operator reviews the store and releases sessions", LATCHES.degraded)
 # Durable audit chain: VR_AUDIT_PATH (default data/audit_log.jsonl, gitignored)
 # persists every event as JSONL and reloads it on restart. Empty path =
 # in-memory ring only.
@@ -976,6 +986,58 @@ def grade_challenge(request: Request, sid: str, req: ChallengeGradeRequest) -> d
     if sess is None:
         raise HTTPException(404, "session not found")
     return sess.grade_challenge(req.response_text, req.response_latency_ms)
+
+
+class LatchReleaseRequest(BaseModel):
+    reason: str = Field(..., min_length=3, max_length=500)
+
+
+def _dev_release_allowed() -> bool:
+    # Read per request so the flag cannot be flipped by importing the module early.
+    return os.environ.get("VR_ALLOW_UNAUTHENTICATED_RELEASE", "").strip().lower() in ("1", "true", "yes", "on")
+
+
+@app.post("/v1/sessions/{sid}/latch/release")
+@app.post("/api/v1/sessions/{sid}/latch/release")
+def release_latch(request: Request, sid: str, req: LatchReleaseRequest) -> dict:
+    """Authoritative release of one session's BLOCK latch (docs/PROTOCOL.md 10.6).
+
+    Server-side only: needs an API key with the explicit ``release`` scope. With
+    auth disabled it is refused unless VR_ALLOW_UNAUTHENTICATED_RELEASE=1.
+    Nothing a client or a model sends can reach this route's effect.
+    """
+    if not AUTH.enabled:
+        if not _dev_release_allowed():
+            raise HTTPException(403, "latch release requires API-key auth (set VR_API_KEYS with a "
+                                     "'release' scope); auth is disabled")
+        who = "dev-unauthenticated"
+    else:
+        key = _guard(request, "release", "latch_release")
+        who = key.key_id if key is not None else "unknown"
+    reason = req.reason.strip()
+    if len(reason) < 3:
+        raise HTTPException(422, "reason is required")
+    if not v2._ID_RE.match(sid):
+        raise HTTPException(404, "no active latch for this session_id")
+    if LATCHES.get(sid) is None:
+        raise HTTPException(404, "no active latch for this session_id")
+    released_at_ms = int(time.time() * 1000)
+    record = {"released_by": who, "reason": reason, "released_at_ms": released_at_ms, "session_id": sid}
+    try:
+        prior = LATCHES.release(sid, record)
+    except LatchStoreError:
+        logging.getLogger(__name__).exception("latch release for %s failed; latch kept", sid)
+        raise HTTPException(500, "release could not be stored; the latch is unchanged") from None
+    if prior is None:
+        raise HTTPException(404, "no active latch for this session_id")
+    # Audit row: key id, reason, time and session_id only (no audio, no PII).
+    ev = AUDIT.append(session_id=sid, caller_id=who, claimed_identity="", risk_score=0.0,
+                      tier="LATCH_RELEASE", features={}, verdict={"event": "latch_release", **record})
+    live = SESSIONS.get(sid)
+    if live is not None:
+        live.apply_release()
+    return {"released": True, "session_id": sid, "released_by": who, "reason": reason,
+            "released_at_ms": released_at_ms, "audit_receipt": ev.receipt_hash}
 
 
 @app.get("/v1/audit")
