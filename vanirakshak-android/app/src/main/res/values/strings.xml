@@ -11,8 +11,8 @@
     <string name="header_contacts_sub">Verified voice embeddings used for real-time authentication</string>
     
     <!-- Quick Actions -->
-    <string name="btn_simulate_genuine">🟢 Test Genuine Call</string>
-    <string name="btn_simulate_clone">🔴 Test AI Clone Attack</string>
+    <string name="btn_simulate_genuine">Simulate: genuine-caller scenario</string>
+    <string name="btn_simulate_clone">Simulate: impersonator scenario</string>
     <string name="btn_verify_call">Verify Call</string>
     <string name="btn_enroll_voice">Enroll Voice</string>
     
@@ -23,18 +23,14 @@
     <!-- Call Screen -->
     <string name="live_call_header">VaniRakshak Kavach — Real-Time Voice Guard</string>
     <string name="call_state_ongoing">Call in Progress • Audio Ingesting (16kHz)</string>
-    <string name="risk_score_label">CALIBRATED CLONE RISK SCORE</string>
-    
+    <string name="risk_score_label">EVIDENCE STATUS</string>
     <!-- Alert Strings -->
-    <string name="verdict_danger_title">CRITICAL: AI VOICE CLONE DETECTED</string>
-    <string name="verdict_danger_desc">High synthetic acoustic artifacts detected. Speaker identity does not match enrolled profile. Fraud probability &gt; 85%.</string>
-    
-    <string name="verdict_warning_title">WARNING: SUSPICIOUS CALL ANOMALY</string>
-    <string name="verdict_warning_desc">Telephony compression / vocoder discrepancy detected. Recommend triggering liveness challenge.</string>
-    
-    <string name="verdict_safe_title">AUTHENTIC VOICE VERIFIED</string>
-    <string name="verdict_safe_desc">Acoustic spectrum matches natural human speech. ECAPA-TDNN speaker cosine similarity: 0.94.</string>
-    
+    <string name="verdict_danger_title">SERVER ACTION: BLOCK</string>
+    <string name="verdict_danger_desc">The server blocked this call. This is a policy action, not a statement about who is speaking.</string>
+    <string name="verdict_warning_title">SERVER ACTION: CHALLENGE</string>
+    <string name="verdict_warning_desc">Verify the caller by another channel before any payment.</string>
+    <string name="verdict_safe_title">NOT ASSESSED</string>
+    <string name="verdict_safe_desc">No evidence supports a reassuring verdict.</string>
     <!-- Challenge Engine -->
     <string name="btn_challenge">⚡ Trigger Liveness Challenge</string>
     <string name="btn_block_call">⛔ Block &amp; Report Fraud</string>
@@ -45,22 +41,21 @@
     <string name="sample_challenge_phrase">"Mango, 8, Nadi, 4, Blue"</string>
 
     <!-- Risk levels shown in the notification and on the guard screen -->
-    <string name="risk_level_high">HIGH CLONE RISK</string>
-    <string name="risk_level_medium">VOICE ANOMALY</string>
-    <string name="risk_level_low">VOICE VERIFIED</string>
-
+    <string name="risk_level_high">BLOCK</string>
+    <string name="risk_level_medium">NOT ASSESSED</string>
+    <string name="risk_level_low">NO PROOF</string>
     <!-- Live call notifications -->
     <string name="notif_incoming_title">Incoming call — %1$s</string>
     <string name="notif_incoming_known">%1$s is a protected contact. Open the live guard to verify the voice.</string>
     <string name="notif_incoming_unknown">Unknown number. Open the live guard to start real-time voice analysis.</string>
     <string name="notif_analyzing_title">Listening to the call</string>
-    <string name="notif_analyzing_body">Analyzing %1$s. The clone-risk score appears here as soon as there is speech to measure.</string>
-    <string name="notif_live_title">%1$s · %2$d%%</string>
-    <string name="notif_live_detail">synthetic %1$d%% · voice match %2$d%%</string>
-    <string name="notif_demo_title">%1$s · %2$d%%</string>
-    <string name="notif_demo_detail">synthetic %1$d%% · speaker match %2$d%%</string>
-    <string name="notif_summary_title">%1$s · %2$s</string>
-    <string name="notif_summary_detail">Final risk %1$d%% · synthetic %2$d%% · voice match %3$d%%</string>
+    <string name="notif_analyzing_body">Listening to %1$s. The server action and the evidence status appear here once there is speech to measure.</string>
+    <string name="notif_live_title">%1$s</string>
+    <string name="notif_live_detail">%1$s</string>
+    <string name="notif_demo_title">SIMULATED call: %1$s</string>
+    <string name="notif_demo_detail">%1$s</string>
+    <string name="notif_summary_title">%1$s: %2$s</string>
+    <string name="notif_summary_detail">Last status: %1$s</string>
     <string name="notif_action_open">Open guard</string>
     <string name="notif_action_block">Block &amp; report</string>
 

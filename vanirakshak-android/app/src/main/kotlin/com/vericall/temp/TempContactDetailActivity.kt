@@ -23,6 +23,9 @@ import com.vericall.data.VaniSampleData
 import com.vericall.databinding.ActivityTempContactDetailBinding
 import com.vericall.model.RiskLevel
 import com.vericall.model.VaniContact
+import com.vericall.presentation.EvidenceMapper
+import com.vericall.presentation.EvidencePanel
+import com.vericall.presentation.Tone
 import com.vericall.shield.VaniIncidentLogger
 import com.vericall.shield.VaniScamShieldController
 import com.vericall.util.VaniBackendConfig
@@ -180,7 +183,7 @@ class TempContactDetailActivity : AppCompatActivity() {
 
         riskListener = { snapshot ->
             latestSnapshot = snapshot
-            applyRisk(snapshot.risk, snapshot.synthetic, snapshot.speakerMatch, snapshot.level, snapshot.message)
+            applyPanel(EvidenceMapper.fromSnapshot(snapshot))
             renderServerVerdict(snapshot)
         }
         VaniRiskBus.addListener(riskListener!!)
@@ -207,7 +210,8 @@ class TempContactDetailActivity : AppCompatActivity() {
         voiceAnalyzer = VaniLiveVoiceAnalyzer(this).apply {
             onAmplitudeUpdated = { pulseOnAmplitudeValue(it) }
             onRiskUpdated = { risk, synthetic, speakerMatch, level, message ->
-                applyRisk(risk, synthetic, speakerMatch, level, message)
+                // On-device demo heuristic: its numbers and wording are never shown.
+                applyPanel(EvidenceMapper.fromSnapshot(VaniRiskBus.Snapshot(risk, synthetic, speakerMatch, level, message, origin = VaniRiskBus.Origin.LOCAL_HEURISTIC)))
             }
             startListening(contact)
         }
@@ -219,40 +223,39 @@ class TempContactDetailActivity : AppCompatActivity() {
         binding.tvCallerAvatar.scaleY = scale
     }
 
-    private fun applyRisk(
-        risk: Int,
-        synthetic: Int,
-        speakerMatch: Int,
-        level: RiskLevel,
-        message: String
-    ) {
-        liveLevel = level
-        binding.tvRiskScoreNumber.text = "$risk%"
-        binding.pbRiskMeter.progress = risk
-        binding.tvMetricAcoustic.text = "$synthetic% synthetic"
-        binding.tvMetricSpeaker.text = "$speakerMatch% match"
-        binding.tvVerdictTitle.text = verdictTitleFor(level)
-        binding.tvVerdictDesc.text = message
+    /**
+     * Paints the evidence panel. The words and glyph carry the meaning; the card
+     * tint is a hint only. No percentage, risk meter, "clone" or "authentic" text.
+     */
+    private fun applyPanel(raw: EvidencePanel) {
+        val panel = if (!isLiveCall) raw.copy(note = listOfNotNull(contact.defaultScenario.demoLabel, raw.note).joinToString(" ")) else raw
+        liveLevel = when (panel.tone) {
+            Tone.ALERT -> RiskLevel.DANGER
+            Tone.CAUTION -> RiskLevel.WARNING
+            Tone.NEUTRAL -> RiskLevel.WARNING
+        }
+        binding.tvRiskScoreNumber.text = "${panel.icon} ${panel.stateWord}"
+        binding.pbRiskMeter.visibility = View.GONE
+        binding.tvMetricAcoustic.text = panel.acousticShort
+        binding.tvMetricSpeaker.text = panel.identityShort
+        binding.tvVerdictTitle.text = panel.headline
+        binding.tvVerdictDesc.text = listOfNotNull(
+            panel.latch, "Acoustic evidence: ${panel.acoustic}", "Identity: ${panel.identity}", "Policy: ${panel.policy}", panel.note
+        ).joinToString("\n")
+        binding.cardRiskContainer.contentDescription = panel.spoken()
 
-        val (alertBg, tone) = toneFor(level)
+        val (alertBg, tone) = toneFor(panel.tone)
         binding.cardRiskContainer.setBackgroundResource(alertBg)
         val color = ContextCompat.getColor(this, tone)
         binding.tvRiskScoreNumber.setTextColor(color)
-        binding.pbRiskMeter.progressTintList = ContextCompat.getColorStateList(this, tone)
-        binding.tvMetricAcoustic.setTextColor(color)
-        binding.tvMetricSpeaker.setTextColor(color)
+        binding.tvMetricAcoustic.setTextColor(ContextCompat.getColor(this, R.color.ink))
+        binding.tvMetricSpeaker.setTextColor(ContextCompat.getColor(this, R.color.ink))
     }
 
-    private fun verdictTitleFor(level: RiskLevel): String = when (level) {
-        RiskLevel.DANGER -> "AI voice-clone impersonation"
-        RiskLevel.WARNING -> "Voice anomaly detected"
-        RiskLevel.SAFE -> "Authentic voice verified"
-    }
-
-    private fun toneFor(level: RiskLevel): Pair<Int, Int> = when (level) {
-        RiskLevel.DANGER -> R.drawable.bg_alert_danger to R.color.error_tone
-        RiskLevel.SAFE -> R.drawable.bg_alert_safe to R.color.success_deep
-        RiskLevel.WARNING -> R.drawable.bg_alert_warning to R.color.warning_deep
+    private fun toneFor(tone: Tone): Pair<Int, Int> = when (tone) {
+        Tone.ALERT -> R.drawable.bg_alert_danger to R.color.error_tone
+        Tone.CAUTION -> R.drawable.bg_alert_warning to R.color.warning_deep
+        Tone.NEUTRAL -> R.drawable.bg_card to R.color.ink
     }
 
     private fun bindCallerInfo(name: String, phone: String, relation: String) {
@@ -263,41 +266,32 @@ class TempContactDetailActivity : AppCompatActivity() {
 
     /** Honest starting point: nothing has been analyzed yet. */
     private fun bindNeutralVerdict() {
-        liveLevel = RiskLevel.WARNING
-        binding.tvRiskScoreNumber.text = "--"
-        binding.pbRiskMeter.progress = 0
-        binding.tvVerdictTitle.text = "Analyzing live voice"
-        binding.tvVerdictDesc.text = "Risk score updates from the actual call audio as the caller speaks."
-        binding.tvMetricAcoustic.text = "--"
-        binding.tvMetricSpeaker.text = "--"
-        binding.cardRiskContainer.setBackgroundResource(R.drawable.bg_card)
-        binding.pbRiskMeter.progressTintList =
-            ContextCompat.getColorStateList(this, R.color.mute)
+        applyPanel(EvidenceMapper.collecting)
     }
-
     /** Server-driven verdict extras: tier badge + receipt hash + server challenge phrase. */
     private fun renderServerVerdict(snapshot: VaniRiskBus.Snapshot) {
+        val fromLegacyServer = snapshot.serverDriven && snapshot.origin != VaniRiskBus.Origin.LOCAL_HEURISTIC &&
+            snapshot.origin != VaniRiskBus.Origin.STATUS
         if (snapshot.listenState == VaniRiskBus.ListenState.LISTENING) {
             binding.tvServerTier.visibility = View.VISIBLE
-            binding.tvServerTier.text = "👂 ${snapshot.message}"
-        } else if (snapshot.serverDriven && !snapshot.tier.isNullOrEmpty()) {
+            binding.tvServerTier.text = snapshot.message
+        } else if (fromLegacyServer && !snapshot.tier.isNullOrEmpty()) {
             binding.tvServerTier.visibility = View.VISIBLE
-            val mode = if (snapshot.interlockActive) " • interlock ${snapshot.interlockActive}" else ""
-            binding.tvServerTier.text = "Server: ${snapshot.tier}$mode"
-        } else if (!snapshot.serverDriven && snapshot.risk > 0) {
+            val mode = if (snapshot.interlockActive) ", interlock latched" else ""
+            binding.tvServerTier.text = "Server action: ${snapshot.tier}$mode (legacy format, no acoustic evidence)"
+        } else if (!snapshot.serverDriven && snapshot.origin != VaniRiskBus.Origin.STATUS) {
             binding.tvServerTier.visibility = View.VISIBLE
-            binding.tvServerTier.text = "On-device fallback (backend unreachable)"
+            binding.tvServerTier.text = "On-device demo heuristic (not a verdict)"
         } else {
             binding.tvServerTier.visibility = View.GONE
         }
 
         if (!snapshot.receiptHash.isNullOrEmpty()) {
             binding.tvReceiptHash.visibility = View.VISIBLE
-            binding.tvReceiptHash.text = "Receipt: ${snapshot.receiptHash}"
+            binding.tvReceiptHash.text = "Server audit hash: ${snapshot.receiptHash.take(16)} (not a delivery or storage confirmation)"
         } else {
             binding.tvReceiptHash.visibility = View.GONE
         }
-
         // Server-issued challenge phrase wins over the local demo list.
         if (!snapshot.challengePhrase.isNullOrEmpty()) {
             binding.cardChallengeBox.visibility = View.VISIBLE
@@ -418,12 +412,12 @@ class TempContactDetailActivity : AppCompatActivity() {
     private fun blockAndTerminateCall(callerName: String) {
         AlertDialog.Builder(this)
             .setTitle("Block call and log incident")
-            .setMessage("Block this incoming call from $callerName? A forensic report will be filed for compliance.")
+            .setMessage("Block this incoming call from $callerName? The call ends and a local incident record is saved on this device only.")
             .setPositiveButton("Block") { _, _ ->
                 voiceAnalyzer?.stopListening()
                 VaniCallRouter.onEnded(this)
                 VaniNotificationHelper.cancelNotification(this)
-                Toast.makeText(this, "Call blocked. Forensic incident report filed.", Toast.LENGTH_LONG).show()
+                Toast.makeText(this, "Call ended. Any incident record stays on this device only.", Toast.LENGTH_LONG).show()
                 finish()
             }
             .setNegativeButton("Cancel", null)
@@ -437,7 +431,13 @@ class TempContactDetailActivity : AppCompatActivity() {
             binding.btnInterlock.text = "Financial interlock"
             binding.btnInterlock.setBackgroundResource(R.drawable.bg_button_secondary)
             binding.btnInterlock.setTextColor(ContextCompat.getColor(this, R.color.ink))
-            Toast.makeText(this, "Financial Interlock Disengaged", Toast.LENGTH_SHORT).show()
+            val serverBlock = latestSnapshot?.let { it.interlockActive || it.tier == "BLOCK" } == true
+            Toast.makeText(
+                this,
+                if (serverBlock) "Your shield switch is off. The server BLOCK for this call stays and cannot be released here."
+                else "Shield switch off",
+                Toast.LENGTH_LONG
+            ).show()
         } else {
             VaniScamShieldController.setUserInterlockEnabled(true)
             binding.btnInterlock.text = "Scam Shield Active (Tap to Disable)"
@@ -450,7 +450,7 @@ class TempContactDetailActivity : AppCompatActivity() {
                     "Active coercion protection enabled for this call:\n\n" +
                         "• Banking OTP and payment notifications are shielded from the screen.\n" +
                         "• Opening banking/UPI apps triggers a critical coercion warning overlay.\n" +
-                        "• All incidents are logged for forensic compliance."
+                        "• Incidents are recorded on this device only."
                 )
                 .setPositiveButton("Understood", null)
                 .show()

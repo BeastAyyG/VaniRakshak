@@ -19,6 +19,9 @@ import android.widget.TextView
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
+import com.vericall.presentation.EvidencePanel
+import com.vericall.presentation.EvidenceTracker
+import com.vericall.presentation.Tone
 
 /**
  * In-app internet calling screen for VaniRakshak Call (Layer 1).
@@ -75,6 +78,7 @@ class VoipCallActivity : AppCompatActivity() {
     private var autoAccept = false
     private var incomingDialog: AlertDialog? = null
     private val logLines = ArrayDeque<String>(60)
+    private val evidence = EvidenceTracker()
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -168,6 +172,7 @@ class VoipCallActivity : AppCompatActivity() {
                 VoipCallManager.CallState.ACTIVE -> "In call with $peer"
                 VoipCallManager.CallState.ENDED -> "Call ended"
             }
+            render(evidence.onCallActive(state == VoipCallManager.CallState.ACTIVE))
             hangupButton.visibility =
                 if (state == VoipCallManager.CallState.ACTIVE ||
                     state == VoipCallManager.CallState.CALLING
@@ -200,19 +205,41 @@ class VoipCallActivity : AppCompatActivity() {
             presenceAdapter.notifyDataSetChanged()
         }
 
+        /**
+         * B's manager still emits banners built from its own wording. They are not rendered.
+         * Only the notices that have no typed callback (legacy-only server, scorer error,
+         * session closed, backend unreachable) are taken as "scoring unavailable"; every
+         * other banner is a duplicate of a typed callback below and is dropped.
+         */
         override fun onBanner(banner: VoipBanner) {
-            bannerView.text = banner.title
-            bannerDetail.text = banner.detail
-            val (bg, fg) = when (banner.level) {
-                VoipBannerLevel.RED -> Color.parseColor("#B3261E") to Color.WHITE
-                VoipBannerLevel.AMBER -> Color.parseColor("#E8A33D") to Color.BLACK
-                VoipBannerLevel.NEUTRAL -> Color.parseColor("#616161") to Color.WHITE
+            when {
+                banner.detail.contains("legacy_only_evidence") -> render(evidence.onLegacyOnly())
+                banner.title == "Scoring unavailable" || banner.title == "Scoring session closed" ->
+                    render(evidence.onUnavailable(banner.detail))
             }
-            bannerView.setBackgroundColor(bg)
-            bannerView.setTextColor(fg)
-            bannerView.visibility = View.VISIBLE
         }
 
+        override fun onVerdictV2(
+            verdict: com.vericall.audio.ScoringWireAdapter.V2Verdict, authorized: Boolean, status: StreamStatus
+        ) {
+            render(evidence.onVerdict(verdict, authorized, status.origin))
+        }
+
+        override fun onVerdictRejected(reason: InvalidationReason) {
+            render(evidence.onRejected(reason))
+        }
+
+        override fun onEvidenceInvalidated(reason: String) {
+            render(evidence.onInvalidated(reason))
+        }
+
+        override fun onStreamStatus(status: StreamStatus) {
+            render(evidence.onStream(status))
+        }
+
+        override fun onLatchState(latched: Boolean, restored: Boolean, unknown: Boolean, reason: String?) {
+            render(evidence.onLatch(latched, restored, unknown, reason))
+        }
         override fun onTestLog(line: String) {
             appendLog(line)
             if (line.startsWith("incoming_call") || line.startsWith("state=RINGING")) {
@@ -223,6 +250,29 @@ class VoipCallActivity : AppCompatActivity() {
         override fun onAudioStats(sentSamples: Long, receivedSamples: Long, rms: Double) {
             statsView.text = "mic sent: ${sentSamples / 16000}s, remote scored: ${receivedSamples / 16000}s, rms=%.1f".format(rms)
         }
+    }
+
+    /**
+     * Paints the evidence panel. Meaning is in the words and the leading glyph;
+     * the background tone is only a hint and is never the sole carrier.
+     */
+    private fun render(p: EvidencePanel) {
+        val idle = p.stateWord == "NO CALL"
+        bannerView.visibility = if (idle) View.GONE else View.VISIBLE
+        bannerDetail.visibility = if (idle) View.GONE else View.VISIBLE
+        bannerView.text = "${p.icon} ${p.stateWord}: ${p.headline}"
+        bannerDetail.text = listOfNotNull(
+            p.latch, "Acoustic evidence: ${p.acoustic}", "Identity: ${p.identity}", "Policy: ${p.policy}", p.note
+        ).joinToString("\n")
+        val (bg, fg) = when (p.tone) {
+            Tone.ALERT -> Color.parseColor("#B3261E") to Color.WHITE
+            Tone.CAUTION -> Color.parseColor("#E8A33D") to Color.BLACK
+            Tone.NEUTRAL -> Color.parseColor("#E0E0E0") to Color.BLACK
+        }
+        bannerView.setBackgroundColor(bg)
+        bannerView.setTextColor(fg)
+        bannerView.contentDescription = p.spoken()
+        bannerView.accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
     }
 
     private fun showIncomingUi() {

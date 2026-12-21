@@ -6,48 +6,17 @@ enum class RiskLevel {
     DANGER
 }
 
-enum class CallScenario(
-    val riskScore: Int,
-    val acousticSyntheticScore: Int,
-    val speakerCosineScore: Int,
-    val channelInfo: String,
-    val latencyMs: Int,
-    val verdictTitle: String,
-    val verdictDescription: String,
-    val level: RiskLevel
-) {
-    AI_CLONE_ATTACK(
-        riskScore = 89,
-        acousticSyntheticScore = 94,
-        speakerCosineScore = 26,
-        channelInfo = "PSTN / G.711 Transcoded (8kHz)",
-        latencyMs = 124,
-        verdictTitle = "CRITICAL: AI VOICE-CLONE IMPERSONATION",
-        verdictDescription = "High synthetic vocoder artifacts detected (XTTS / ElevenLabs signature). Speaker characteristics fail ECAPA-TDNN baseline. High financial fraud probability.",
-        level = RiskLevel.DANGER
-    ),
-    GENUINE_CALL(
-        riskScore = 11,
-        acousticSyntheticScore = 5,
-        speakerCosineScore = 96,
-        channelInfo = "VoIP / Opus Wideband (16kHz)",
-        latencyMs = 98,
-        verdictTitle = "AUTHENTIC HUMAN VOICE VERIFIED",
-        verdictDescription = "Speech acoustics match biological vocal tract physiology. Speaker identity confirmed against enrolled 192-dim voice embedding.",
-        level = RiskLevel.SAFE
-    ),
-    SUSPICIOUS_ANOMALY(
-        riskScore = 62,
-        acousticSyntheticScore = 58,
-        speakerCosineScore = 54,
-        channelInfo = "GSM-EFR Cellular (8kHz)",
-        latencyMs = 142,
-        verdictTitle = "WARNING: VOICE ANOMALY DETECTED",
-        verdictDescription = "Lossy transcode with micro-tremor irregularities. Discrepancy in pitch contour. Trigger active challenge to verify caller liveness.",
-        level = RiskLevel.WARNING
-    )
+/**
+ * Canned demo scenarios for the sample contacts. They are SIMULATED: no audio is
+ * analyzed and no score, probability, receipt or authenticity claim exists. They
+ * carry only a label that says what the button simulates; the guard screen and
+ * notifications must say "simulated" for them (see notif_demo_* strings).
+ */
+enum class CallScenario(val demoLabel: String) {
+    AI_CLONE_ATTACK("Simulated scenario: a caller the demo pretends is an impersonator. Nothing was analyzed."),
+    GENUINE_CALL("Simulated scenario: a caller the demo pretends is the real person. Nothing was analyzed, and this is not a verification."),
+    SUSPICIOUS_ANOMALY("Simulated scenario: an unclear call. Nothing was analyzed.")
 }
-
 data class VaniContact(
     val id: String,
     val name: String,

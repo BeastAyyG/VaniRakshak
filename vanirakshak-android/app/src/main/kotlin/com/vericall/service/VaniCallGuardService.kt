@@ -48,6 +48,21 @@ class VaniCallGuardService : Service() {
     private var activePhone: String? = null
     private var keywordTrigger: VaniKeywordTrigger? = null
 
+    /**
+     * One-way latch at the publishing point: once the server said BLOCK/interlock, no later
+     * snapshot (status line, identity check, local heuristic) may show anything weaker for
+     * the rest of the call, and nothing on this phone releases it.
+     */
+    private fun publishLatched(s: VaniRiskBus.Snapshot) {
+        if (s.interlockActive || s.tier == "BLOCK") latchedBlock = true
+        VaniRiskBus.publish(
+            if (latchedBlock && !(s.tier == "BLOCK" && s.interlockActive)) {
+                s.copy(tier = "BLOCK", level = RiskLevel.DANGER, interlockActive = true)
+            } else s
+        )
+    }
+
+
     /** Sent by the UI "Verify Speaker" button to ask the backend model:
      *  "is this the enrolled target voice (Modi ji)?" */
     companion object {
@@ -115,17 +130,11 @@ class VaniCallGuardService : Service() {
         if (ContextCompat.checkSelfPermission(this, android.Manifest.permission.RECORD_AUDIO)
             != PackageManager.PERMISSION_GRANTED
         ) {
-            VaniRiskBus.publish(
-                VaniRiskBus.Snapshot(
-                    0, 0, 0, RiskLevel.WARNING,
-                    getString(com.vericall.R.string.analyzer_no_permission)
+            publishLatched(
+                VaniRiskBus.Snapshot.status(getString(com.vericall.R.string.analyzer_no_permission)
                 )
             )
-            VaniNotificationHelper.showLiveRiskNotification(
-                this, name, phone, 0, 0, 0, RiskLevel.WARNING,
-                getString(com.vericall.R.string.analyzer_no_permission),
-                enrolled
-            )
+            VaniRiskBus.last?.let { VaniNotificationHelper.showLiveRiskNotification(this, name, phone, it, enrolled) }
             return START_NOT_STICKY
         }
 
@@ -177,14 +186,9 @@ class VaniCallGuardService : Service() {
                         message = "Server verdict: BLOCK — do not proceed with any transaction."
                     )
                 } else snapshot
-                VaniRiskBus.publish(effective)
+                publishLatched(effective)
                 VaniScamShieldController.onRiskScoreUpdated(effective.risk)
-                VaniNotificationHelper.showLiveRiskNotification(
-                    this@VaniCallGuardService, name, phone,
-                    effective.risk, effective.synthetic, effective.speakerMatch,
-                    effective.level, effective.message, enrolled,
-                    tier = effective.tier, receiptHash = effective.receiptHash
-                )
+                VaniNotificationHelper.showLiveRiskNotification(this@VaniCallGuardService, name, phone, effective, enrolled)
             }
             onExhausted = {
                 android.util.Log.w(TAG, "Server stream unreachable — offline fallback")
@@ -268,10 +272,8 @@ class VaniCallGuardService : Service() {
             id = "live_call", name = name, phone = phone,
             relation = "Live incoming call", isVoiceEnrolled = enrolled
         )
-        VaniRiskBus.publish(
-            VaniRiskBus.Snapshot(
-                0, 0, 0, RiskLevel.WARNING,
-                "Backend unreachable — using on-device analysis (not a server verdict)."
+        publishLatched(
+            VaniRiskBus.Snapshot.status("Backend unreachable — using on-device analysis (not a server verdict)."
             )
         )
         analyzer = VaniLiveVoiceAnalyzer(this).apply {
@@ -282,20 +284,17 @@ class VaniCallGuardService : Service() {
                 )
                 if (latchedBlock) {
                     // Even locally, never downgrade a latched BLOCK.
-                    VaniRiskBus.publish(
+                    publishLatched(
                         snapshot.copy(
                             tier = "BLOCK", level = RiskLevel.DANGER,
                             interlockActive = true
                         )
                     )
                 } else {
-                    VaniRiskBus.publish(snapshot)
+                    publishLatched(snapshot)
                 }
                 VaniScamShieldController.onRiskScoreUpdated(risk)
-                VaniNotificationHelper.showLiveRiskNotification(
-                    this@VaniCallGuardService, name, phone,
-                    risk, synthetic, speakerMatch, level, message, enrolled
-                )
+                VaniRiskBus.last?.let { VaniNotificationHelper.showLiveRiskNotification(this@VaniCallGuardService, name, phone, it, enrolled) }
             }
             onAmplitudeUpdated = { VaniRiskBus.publishAmplitude(it) }
             startListening(who)
@@ -322,10 +321,8 @@ class VaniCallGuardService : Service() {
     private fun startArmedMode(name: String, phone: String, enrolled: Boolean, contact: VaniContact) {
         if (keywordTrigger != null) return
         android.util.Log.i(TAG, "Armed: listening for money-talk keywords, server idle")
-        VaniRiskBus.publish(
-            VaniRiskBus.Snapshot(
-                0, 0, 0, RiskLevel.WARNING,
-                "Listening for money-talk (bank, OTP, UPI, payment…) — server wakes on match.",
+        publishLatched(
+            VaniRiskBus.Snapshot.status("Listening for money-talk (bank, OTP, UPI, payment…) — server wakes on match.",
                 listenState = VaniRiskBus.ListenState.LISTENING
             )
         )
@@ -333,10 +330,8 @@ class VaniCallGuardService : Service() {
             android.util.Log.i(TAG, "Keyword heard: '$hit' — waking server stream")
             keywordTrigger?.stop()
             keywordTrigger = null
-            VaniRiskBus.publish(
-                VaniRiskBus.Snapshot(
-                    0, 0, 0, RiskLevel.WARNING,
-                    "Heard \"$hit\" — contacting server for live scoring…",
+            publishLatched(
+                VaniRiskBus.Snapshot.status("Heard \"$hit\" — contacting server for live scoring…",
                     listenState = VaniRiskBus.ListenState.LISTENING
                 )
             )
@@ -360,42 +355,27 @@ class VaniCallGuardService : Service() {
         // In server-streaming mode the backend already runs ASV per window —
         // the manual button only matters for the offline fallback's ring buffer.
         if (analyzer == null) {
-            VaniRiskBus.publish(
-                VaniRiskBus.Snapshot(
-                    0, 0, 0, RiskLevel.WARNING,
-                    "Speaker verify: server stream already includes voice verification per window."
+            publishLatched(
+                VaniRiskBus.Snapshot.status("Identity check is not available while the server stream is running: this stream format does not report identity."
                 )
             )
             return
         }
         val pcm = analyzer?.getRecentPcm(2.0f) ?: ShortArray(0)
         if (pcm.isEmpty()) {
-            VaniRiskBus.publish(
-                VaniRiskBus.Snapshot(
-                    0, 0, 0, RiskLevel.WARNING,
-                    "Speaker verify: not enough live audio captured yet."
+            publishLatched(
+                VaniRiskBus.Snapshot.status("Speaker verify: not enough live audio captured yet."
                 )
             )
             return
         }
         VaniSpeakerVerifier.verify(this, pcm, 16000) { verdict ->
-            val (level, message) = when {
-                !verdict.available ->
-                    RiskLevel.WARNING to "Speaker verify unavailable: ${verdict.reason ?: "backend not reachable"}"
-                verdict.isTarget ->
-                    RiskLevel.SAFE to "Speaker verified — this is the enrolled voice (Modi ji)."
-                else ->
-                    RiskLevel.DANGER to "Speaker is NOT the enrolled Modi voice. Verify caller identity before any bank/transaction step."
-            }
-            VaniRiskBus.publish(
-                VaniRiskBus.Snapshot(
-                    risk = if (verdict.isTarget) 6 else 92,
-                    synthetic = if (verdict.isTarget) 4 else 95,
-                    speakerMatch = if (verdict.isTarget) 98 else 8,
-                    level = level,
-                    message = message
-                )
+            // Identity only (is this the enrolled voice?). It never says clone, synthetic or genuine,
+            // carries no invented percentages, and a mismatch is a WARNING, not a block.
+            val panel = com.vericall.presentation.EvidenceMapper.identityCheck(
+                verdict.available, verdict.isTarget, verdict.reason
             )
+            publishLatched(VaniRiskBus.Snapshot.status("Identity check: " + panel.headline))
         }
     }
 
