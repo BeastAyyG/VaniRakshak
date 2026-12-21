@@ -1,0 +1,12 @@
+# Isolated dependency specification for the Mamba-2 candidate (issue #34).
+# Install ONLY in a separate environment, never into the production or shared ML env.
+# NOT INSTALLABLE YET: the draft preregistration (PR #27 docs/20) names upstream
+# https://github.com/state-spaces/mamba but pins no immutable revision (BLOCKER B1).
+# Fill the placeholders from the signed preregistration; do not invent a pin.
+#
+# Required (versions/commit TBD by sign-off, verified on the exact target):
+#   mamba-ssm @ git+https://github.com/state-spaces/mamba@<FULL_40_CHAR_COMMIT_TBD>
+#   causal-conv1d @ git+https://github.com/Dao-AILab/causal-conv1d@<FULL_40_CHAR_COMMIT_TBD>
+#   torch==<TBD CUDA build matching the target driver and GPU architecture>
+#   triton==<TBD, as required by the pinned mamba-ssm>
+#   numpy<2.0.0   # ml/requirements.txt contract
