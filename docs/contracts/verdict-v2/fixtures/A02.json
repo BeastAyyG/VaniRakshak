@@ -1,0 +1,114 @@
+{
+  "fixture_id": "A02",
+  "contract_revision": "verdict-v2.r1",
+  "title": "Same acoustic input, different context",
+  "rule": "Acoustic score/label stay constant when only context (and so the fused tier) changes; policy may change.",
+  "steps": [
+    {
+      "kind": "evidence",
+      "name": "low_context",
+      "input": {
+        "cm_llr": -2.0,
+        "quality": {
+          "duration_s": 4.04,
+          "rms_dbfs": -22.0,
+          "speech_ratio": 0.8,
+          "snr_db": 20.0
+        },
+        "detector_kind": "trained",
+        "detector_name": "CMModelAASIST",
+        "target": {
+          "selection": "explicit",
+          "user_id": "target-a"
+        },
+        "similarity": 0.8,
+        "enrolled": true,
+        "synthetic_backend": false,
+        "legacy_tier": "ALLOW",
+        "risk_score": 20.0,
+        "override": null,
+        "latched": false,
+        "latch_reason": null,
+        "latch_since_seq": null,
+        "acoustic_challenge_at": null
+      },
+      "expect": {
+        "acoustic": {
+          "status": "available",
+          "score": 0.8808,
+          "cm_llr": -2.0,
+          "calibrated": false,
+          "label": null,
+          "reason": null,
+          "score_kind": "cm_logistic_uncalibrated"
+        },
+        "policy": {
+          "action": "ALLOW",
+          "authorizes": true
+        }
+      }
+    },
+    {
+      "kind": "evidence",
+      "name": "high_context",
+      "input": {
+        "cm_llr": -2.0,
+        "quality": {
+          "duration_s": 4.04,
+          "rms_dbfs": -22.0,
+          "speech_ratio": 0.8,
+          "snr_db": 20.0
+        },
+        "detector_kind": "trained",
+        "detector_name": "CMModelAASIST",
+        "target": {
+          "selection": "explicit",
+          "user_id": "target-a"
+        },
+        "similarity": 0.8,
+        "enrolled": true,
+        "synthetic_backend": false,
+        "legacy_tier": "CHALLENGE",
+        "risk_score": 60.0,
+        "override": null,
+        "latched": false,
+        "latch_reason": null,
+        "latch_since_seq": null,
+        "acoustic_challenge_at": null
+      },
+      "expect": {
+        "acoustic": {
+          "status": "available",
+          "score": 0.8808,
+          "cm_llr": -2.0,
+          "calibrated": false,
+          "label": null,
+          "reason": null,
+          "score_kind": "cm_logistic_uncalibrated"
+        },
+        "policy": {
+          "action": "CHALLENGE",
+          "authorizes": false
+        }
+      }
+    }
+  ],
+  "invariants": [
+    {
+      "type": "equal_across",
+      "path": "acoustic",
+      "steps": [
+        "low_context",
+        "high_context"
+      ]
+    },
+    {
+      "type": "differs_across",
+      "path": "policy.action",
+      "steps": [
+        "low_context",
+        "high_context"
+      ]
+    }
+  ]
+}

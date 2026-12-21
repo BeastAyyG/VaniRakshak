@@ -1,0 +1,146 @@
+{
+  "fixture_id": "A07",
+  "contract_revision": "verdict-v2.r1",
+  "title": "Null override clears the reason; a latched action holds",
+  "rule": "override and its reason are recomputed each window. A BLOCK latch persists until authoritative resolution (none exists in this slice).",
+  "steps": [
+    {
+      "kind": "evidence",
+      "name": "override_impostor",
+      "input": {
+        "cm_llr": -2.0,
+        "quality": {
+          "duration_s": 4.04,
+          "rms_dbfs": -22.0,
+          "speech_ratio": 0.8,
+          "snr_db": 20.0
+        },
+        "detector_kind": "trained",
+        "detector_name": "CMModelAASIST",
+        "target": {
+          "selection": "explicit",
+          "user_id": "target-a"
+        },
+        "similarity": 0.8,
+        "enrolled": true,
+        "synthetic_backend": false,
+        "legacy_tier": "BLOCK",
+        "risk_score": 70.0,
+        "override": "impostor",
+        "latched": true,
+        "latch_reason": "impostor",
+        "latch_since_seq": 4,
+        "acoustic_challenge_at": null
+      },
+      "expect": {
+        "policy": {
+          "action": "BLOCK",
+          "override": "impostor",
+          "override_reason": "decisive_speaker_mismatch",
+          "reasons": [
+            "decisive_speaker_mismatch",
+            "latched_block"
+          ],
+          "latch": {
+            "active": true,
+            "reason": "impostor",
+            "since_seq": 4,
+            "resolution": null
+          }
+        }
+      }
+    },
+    {
+      "kind": "evidence",
+      "name": "override_cleared_latch_holds",
+      "input": {
+        "cm_llr": -2.0,
+        "quality": {
+          "duration_s": 4.04,
+          "rms_dbfs": -22.0,
+          "speech_ratio": 0.8,
+          "snr_db": 20.0
+        },
+        "detector_kind": "trained",
+        "detector_name": "CMModelAASIST",
+        "target": {
+          "selection": "explicit",
+          "user_id": "target-a"
+        },
+        "similarity": 0.8,
+        "enrolled": true,
+        "synthetic_backend": false,
+        "legacy_tier": "ALLOW",
+        "risk_score": 10.0,
+        "override": null,
+        "latched": true,
+        "latch_reason": "impostor",
+        "latch_since_seq": 4,
+        "acoustic_challenge_at": null
+      },
+      "expect": {
+        "policy": {
+          "action": "BLOCK",
+          "window_action": "ALLOW",
+          "override": null,
+          "override_reason": null,
+          "reasons": [
+            "latched_block"
+          ],
+          "authorizes": false,
+          "interlock_active": true,
+          "latch": {
+            "active": true,
+            "reason": "impostor",
+            "since_seq": 4,
+            "resolution": null
+          }
+        }
+      }
+    },
+    {
+      "kind": "evidence",
+      "name": "no_latch_no_override",
+      "input": {
+        "cm_llr": -2.0,
+        "quality": {
+          "duration_s": 4.04,
+          "rms_dbfs": -22.0,
+          "speech_ratio": 0.8,
+          "snr_db": 20.0
+        },
+        "detector_kind": "trained",
+        "detector_name": "CMModelAASIST",
+        "target": {
+          "selection": "explicit",
+          "user_id": "target-a"
+        },
+        "similarity": 0.8,
+        "enrolled": true,
+        "synthetic_backend": false,
+        "legacy_tier": "ALLOW",
+        "risk_score": 10.0,
+        "override": null,
+        "latched": false,
+        "latch_reason": null,
+        "latch_since_seq": null,
+        "acoustic_challenge_at": null
+      },
+      "expect": {
+        "policy": {
+          "action": "ALLOW",
+          "override": null,
+          "override_reason": null,
+          "reasons": [],
+          "latch": {
+            "active": false,
+            "reason": null,
+            "since_seq": null,
+            "resolution": null
+          }
+        }
+      }
+    }
+  ],
+  "invariants": []
+}

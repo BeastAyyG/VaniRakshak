@@ -1,0 +1,174 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/BeastAyyG/VaniRakshak/docs/contracts/verdict-v2/verdict.schema.json",
+  "title": "VaniRakshak verdict envelope, revision verdict-v2.r1",
+  "description": "One scored window. acoustic = audio-only evidence; identity = similarity to an explicitly selected target; policy = server action. Every threshold named in this contract is provisional and uncalibrated.",
+  "type": "object",
+  "required": ["type", "schema_version", "contract_revision", "session_id", "seq", "epoch", "freshness",
+               "acoustic", "identity", "policy", "context", "legacy", "receipt_hash"],
+  "additionalProperties": false,
+  "properties": {
+    "type": {"const": "verdict"},
+    "schema_version": {"const": 2},
+    "contract_revision": {"const": "verdict-v2.r1"},
+    "session_id": {"type": "string", "minLength": 1},
+    "seq": {"type": "integer", "minimum": 1, "description": "Per-session verdict counter. Strictly increasing."},
+    "epoch": {"type": "integer", "minimum": 1, "description": "Evidence epoch. Advances on every admitted evidence_reset. A verdict with a lower epoch than the client's current epoch is late and must be discarded."},
+    "freshness": {
+      "type": "object",
+      "required": ["mode", "issued_at_ms", "expires_at_ms", "ttl_ms", "ttl_provisional", "audio_window"],
+      "additionalProperties": false,
+      "properties": {
+        "mode": {"enum": ["live", "batch"]},
+        "issued_at_ms": {"type": "integer"},
+        "expires_at_ms": {"type": ["integer", "null"], "description": "null only for batch (uploaded file) verdicts. Past this instant a live verdict authorizes nothing."},
+        "ttl_ms": {"type": ["integer", "null"]},
+        "ttl_provisional": {"const": true},
+        "audio_window": {
+          "type": "object",
+          "required": ["samples", "sample_rate", "duration_ms"],
+          "additionalProperties": false,
+          "properties": {
+            "samples": {"type": "integer", "minimum": 0},
+            "sample_rate": {"const": 16000},
+            "duration_ms": {"type": "integer", "minimum": 0}
+          }
+        }
+      }
+    },
+    "acoustic": {"$ref": "#/$defs/acoustic"},
+    "identity": {"$ref": "#/$defs/identity"},
+    "policy": {"$ref": "#/$defs/policy"},
+    "context": {
+      "type": "object",
+      "required": ["risk_weight", "semantic_risk"],
+      "additionalProperties": false,
+      "properties": {"risk_weight": {"type": "number"}, "semantic_risk": {"type": "number"}}
+    },
+    "legacy": {
+      "type": "object",
+      "description": "Legacy v1 meanings, unchanged. p_spoof is the fused posterior, NOT an acoustic score.",
+      "required": ["risk_score", "p_spoof", "tier", "p_spoof_semantics", "metrics"],
+      "additionalProperties": false,
+      "properties": {
+        "risk_score": {"type": "number"},
+        "p_spoof": {"type": "number"},
+        "tier": {"enum": ["ALLOW", "CHALLENGE", "BLOCK"]},
+        "p_spoof_semantics": {"const": "legacy_fused_posterior_not_acoustic"},
+        "metrics": {"type": "object"}
+      }
+    },
+    "challenge": {"type": ["object", "null"]},
+    "semantic": {"type": ["object", "null"]},
+    "receipt_hash": {"type": "string"}
+  },
+  "$defs": {
+    "acoustic": {
+      "type": "object",
+      "required": ["status", "score", "score_kind", "calibrated", "cm_llr", "label", "label_reason", "quality",
+                   "reason", "provenance"],
+      "additionalProperties": false,
+      "properties": {
+        "status": {"enum": ["available", "unavailable", "simulated"]},
+        "score": {"type": ["number", "null"], "minimum": 0, "maximum": 1,
+                  "description": "1/(1+exp(cm_llr)); higher = more spoof-like. Null unless status is available. A monotone squash of an uncalibrated LLR: NOT a probability."},
+        "score_kind": {"const": "cm_logistic_uncalibrated"},
+        "calibrated": {"const": false},
+        "cm_llr": {"type": ["number", "null"]},
+        "label": {"type": "null", "description": "Reserved. No acoustic boundary is approved, so always null."},
+        "label_reason": {"const": "no_approved_boundary"},
+        "quality": {
+          "type": ["object", "null"],
+          "additionalProperties": false,
+          "properties": {
+            "duration_s": {"type": ["number", "null"]},
+            "rms_dbfs": {"type": ["number", "null"]},
+            "speech_ratio": {"type": ["number", "null"]},
+            "snr_db": {"type": ["number", "null"]}
+          }
+        },
+        "reason": {"enum": [null, "no_window", "silence", "insufficient_speech", "poor_audio_quality",
+                            "detector_nonfinite", "stub_detector", "legacy_only_evidence"]},
+        "provenance": {
+          "type": "object",
+          "required": ["detector", "kind", "calibration"],
+          "additionalProperties": false,
+          "properties": {
+            "detector": {"type": ["string", "null"]},
+            "kind": {"enum": ["trained", "heuristic_stub"]},
+            "calibration": {"const": "provisional_uncalibrated"}
+          }
+        }
+      },
+      "allOf": [
+        {"if": {"properties": {"status": {"const": "available"}}},
+         "then": {"properties": {"score": {"type": "number"}, "cm_llr": {"type": "number"}, "reason": {"const": null}}}},
+        {"if": {"properties": {"status": {"enum": ["unavailable", "simulated"]}}},
+         "then": {"properties": {"score": {"type": "null"}, "cm_llr": {"type": "null"}, "reason": {"type": "string"}}}}
+      ]
+    },
+    "target": {
+      "type": "object",
+      "required": ["selection", "user_id", "peer_id", "peer_verified"],
+      "additionalProperties": false,
+      "properties": {
+        "selection": {"enum": ["explicit", "server_default_anchor", "legacy_fallback", "none"]},
+        "user_id": {"type": ["string", "null"]},
+        "peer_id": {"type": ["string", "null"]},
+        "peer_verified": {"const": false, "description": "Nothing in this revision binds the audio to a peer or profile."}
+      }
+    },
+    "identity": {
+      "type": "object",
+      "required": ["status", "similarity", "target", "backend", "reason", "thresholds"],
+      "additionalProperties": false,
+      "properties": {
+        "status": {"enum": ["matched", "mismatched", "inconclusive", "unenrolled", "unavailable", "simulated", "no_target"]},
+        "similarity": {"type": ["number", "null"],
+                       "description": "Null unless status is matched, mismatched or inconclusive."},
+        "target": {"$ref": "#/$defs/target"},
+        "backend": {"enum": ["real", "synthetic"]},
+        "reason": {"type": ["string", "null"]},
+        "thresholds": {
+          "type": "object",
+          "required": ["match_above", "mismatch_below", "provisional"],
+          "additionalProperties": false,
+          "properties": {"match_above": {"type": "number"}, "mismatch_below": {"type": "number"},
+                         "provisional": {"const": true}}
+        }
+      }
+    },
+    "policy": {
+      "type": "object",
+      "required": ["action", "window_action", "authorizes", "override", "override_reason", "reasons", "latch",
+                   "interlock_active", "challenge_open", "basis", "thresholds", "risk_score"],
+      "additionalProperties": false,
+      "properties": {
+        "action": {"enum": ["ALLOW", "UNASSESSED", "CHALLENGE", "BLOCK"],
+                   "description": "Effective server action, severity ALLOW < UNASSESSED < CHALLENGE < BLOCK. UNASSESSED means no usable evidence and no reassurance."},
+        "window_action": {"enum": ["ALLOW", "UNASSESSED", "CHALLENGE", "BLOCK"]},
+        "authorizes": {"type": "boolean", "description": "True only when action is ALLOW. Clients must additionally require a fresh verdict (freshness.expires_at_ms), acoustic.status == available and no latch."},
+        "override": {"enum": [null, "impostor", "clone"]},
+        "override_reason": {"enum": [null, "decisive_speaker_mismatch", "clone_rule"]},
+        "reasons": {"type": "array", "items": {"type": "string"}},
+        "latch": {
+          "type": "object",
+          "required": ["active", "reason", "since_seq", "resolution"],
+          "additionalProperties": false,
+          "properties": {"active": {"type": "boolean"}, "reason": {"type": ["string", "null"]},
+                         "since_seq": {"type": ["integer", "null"]}, "resolution": {"type": "null"}}
+        },
+        "interlock_active": {"type": "boolean"},
+        "challenge_open": {"type": "boolean"},
+        "basis": {"const": "legacy_fusion_provisional"},
+        "thresholds": {
+          "type": "object",
+          "required": ["acoustic_challenge_at", "provisional"],
+          "additionalProperties": false,
+          "properties": {"acoustic_challenge_at": {"type": ["number", "null"]}, "provisional": {"const": true}}
+        },
+        "risk_score": {"type": ["number", "null"]}
+      }
+    }
+  }
+}

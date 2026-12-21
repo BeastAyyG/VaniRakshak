@@ -32,6 +32,7 @@ from pydantic import BaseModel, Field
 
 from ..config import settings
 from ..session import CallSession, SessionContext
+from .. import verdict_v2 as v2
 from ..privacy.audit import AuditLog
 from ..alerts import AlertDispatcher, build_alert_payload
 from ..detectors.pipeline import DetectionPipeline
@@ -292,6 +293,13 @@ class AnalyzeResponse(BaseModel):
     # Advisory only — see the `semantic` field in docs/PROTOCOL.md.
     semantic: Optional[dict] = None
 
+    # verdict-v2 envelope for the representative window, present only when the
+    # caller asked for ``verdict_schema=2`` (docs/PROTOCOL.md section 10). All
+    # fields above keep their legacy meaning; in particular ``p_spoof`` and the
+    # policy-derived ``verdict`` label are NOT acoustic evidence.
+    verdict_v2: Optional[dict] = None
+    verdict_v2_summary: Optional[dict] = None
+
 
 class SessionStartRequest(BaseModel):
     caller_id: str = "+91-0000000000"
@@ -299,6 +307,10 @@ class SessionStartRequest(BaseModel):
     transaction_value_inr: float = 0.0
     origin_country: str = "IN"
     prior_fraud_score: float = 0.0
+    # verdict-v2: 2 selects the strict contract (explicit ``target``, no anchor
+    # fallback). Default 1 keeps the legacy behaviour unchanged.
+    verdict_schema: int = 1
+    target: Optional[dict] = None
 
 
 class ChallengeGradeRequest(BaseModel):
@@ -526,9 +538,31 @@ async def analyze(
     file: Optional[UploadFile] = File(None),
     caller_id: str = Form("+91-0000000000"),
     claimed_identity: str = Form(""),
+    verdict_schema: int = Form(1),
+    target_mode: str = Form(""),
+    target_user_id: str = Form(""),
 ) -> AnalyzeResponse:
-    # claimed_identity may be "" here; the anchor fallback resolves it below,
-    # and an empty string means "no identity claimed", not "any identity".
+    # Legacy (verdict_schema=1): claimed_identity may be "" here; the anchor
+    # fallback resolves it below. v2 (verdict_schema=2): the target is selected
+    # explicitly via target_mode/target_user_id and a blank claim never falls
+    # back to the loaded anchor.
+    if verdict_schema not in v2.SUPPORTED_SCHEMAS:
+        raise HTTPException(400, {"code": "unsupported_schema", "supported": list(v2.SUPPORTED_SCHEMAS)})
+    target_sel: Optional[v2.TargetSelection] = None
+    if verdict_schema == 2:
+        try:  # authenticate before revealing validation detail
+            AUTH.authenticate(extract_secret(request.headers))
+        except AuthError as e:
+            raise HTTPException(status_code=e.status, detail=e.detail) from None
+        try:
+            target_sel = v2.parse_target(
+                ({"mode": target_mode, "user_id": target_user_id} if target_mode else None),
+                anchor_user_id=ANCHOR_STATE.get("user_id"),
+                claimed_legacy=claimed_identity,
+            )
+        except v2.HandshakeError as e:
+            raise HTTPException(400, e.to_message()) from None
+        claimed_identity = target_sel.claimed_identity
     _guard(request, "analyze", "analyze",
            acting_as=claimed_identity or None)
     upload = audio or file
@@ -546,7 +580,12 @@ async def analyze(
     sid = f"analyze-{uuid.uuid4().hex[:8]}"
     sess = CallSession(
         sid,
-        SessionContext(caller_id=caller_id, claimed_identity=_resolve_claimed_identity(claimed_identity)),
+        (SessionContext(caller_id=caller_id, claimed_identity=target_sel.claimed_identity,
+                        schema_version=2, target=target_sel, live=False)
+         if target_sel is not None else
+         SessionContext(caller_id=caller_id, claimed_identity=_resolve_claimed_identity(claimed_identity),
+                        target=v2.legacy_target(claimed_identity, resolved=_resolve_claimed_identity(claimed_identity)),
+                        live=False)),
         audit=AUDIT,
         pipeline=PIPELINE
     )
@@ -761,7 +800,24 @@ async def analyze(
             tier=last.tier,
             interlock_active=(last.tier == "BLOCK"),
             receipt_hash=last.receipt_hash,
+            verdict=last.verdict_v2,
         ))
+
+    v2_env = last.verdict_v2 if verdict_schema == 2 else None
+    v2_summary = None
+    if v2_env is not None:
+        envs = [cr.verdict_v2 for cr in sess.history if cr.verdict_v2]
+        v2_summary = {
+            "windows": len(envs),
+            "windows_acoustic_available": sum(1 for e in envs if e["acoustic"]["status"] == "available"),
+            "any_block": any(e["policy"]["window_action"] == "BLOCK" for e in envs),
+            "representative_seq": v2_env["seq"],
+            "pooling": pooling_mode,
+            "windows_acoustic": [
+                {"seq": e["seq"], "status": e["acoustic"]["status"], "score": e["acoustic"]["score"],
+                 "reason": e["acoustic"]["reason"]} for e in envs
+            ],
+        }
 
     return AnalyzeResponse(
         status="success",
@@ -801,6 +857,8 @@ async def analyze(
         dpdp_compliance=dpdp,
         target_speaker=target_speaker,
         semantic=semantic,
+        verdict_v2=v2_env,
+        verdict_v2_summary=v2_summary,
     )
 
 
@@ -868,21 +926,43 @@ async def verify_speaker(request: Request,
 @app.post("/v1/sessions")
 @app.post("/api/v1/sessions")
 def start_session(request: Request, req: SessionStartRequest) -> dict:
-    _guard(request, "stream", "sessions")
-    sid = f"call-{uuid.uuid4().hex[:10]}"
-    SESSIONS[sid] = CallSession(
-        sid,
-        SessionContext(
+    if req.verdict_schema not in v2.SUPPORTED_SCHEMAS:
+        raise HTTPException(400, {"code": "unsupported_schema", "supported": list(v2.SUPPORTED_SCHEMAS)})
+    if req.verdict_schema == 2:
+        _guard(request, "stream", "sessions")  # authenticate before revealing validation detail
+        try:
+            sel = v2.parse_target(req.target, anchor_user_id=ANCHOR_STATE.get("user_id"),
+                                  claimed_legacy=req.claimed_identity)
+            for key, lo, hi, val in (("transaction_value_inr", 0.0, 1e12, req.transaction_value_inr),
+                                     ("prior_fraud_score", 0.0, 1.0, req.prior_fraud_score)):
+                if not v2.finite(val) or not (lo <= val <= hi):
+                    raise v2.HandshakeError("invalid_handshake", key, f"{key} out of range")
+        except v2.HandshakeError as e:
+            raise HTTPException(400, e.to_message()) from None
+        _guard(request, "stream", "sessions", acting_as=sel.claimed_identity or None)
+        ctx = SessionContext(
+            caller_id=req.caller_id, claimed_identity=sel.claimed_identity,
+            transaction_value_inr=req.transaction_value_inr, origin_country=req.origin_country,
+            prior_fraud_score=req.prior_fraud_score, schema_version=2, target=sel,
+        )
+    else:
+        _guard(request, "stream", "sessions")
+        resolved = _resolve_claimed_identity(req.claimed_identity)
+        ctx = SessionContext(
             caller_id=req.caller_id,
-            claimed_identity=_resolve_claimed_identity(req.claimed_identity),
+            claimed_identity=resolved,
             transaction_value_inr=req.transaction_value_inr,
             origin_country=req.origin_country,
             prior_fraud_score=req.prior_fraud_score,
-        ),
-        audit=AUDIT,
-        pipeline=PIPELINE
-    )
-    return {"session_id": sid}
+            target=v2.legacy_target(req.claimed_identity, resolved=resolved),
+        )
+    sid = f"call-{uuid.uuid4().hex[:10]}"
+    SESSIONS[sid] = CallSession(sid, ctx, audit=AUDIT, pipeline=PIPELINE)
+    out: dict = {"session_id": sid}
+    if req.verdict_schema == 2:
+        out.update({"verdict_schema": 2, "contract_revision": v2.CONTRACT_REVISION,
+                    "target": ctx.target.to_dict() if ctx.target else None})
+    return out
 
 
 @app.post("/v1/sessions/{sid}/challenge")
@@ -906,6 +986,52 @@ def tail_audit(request: Request, n: int = 50) -> dict:
         "chain_valid": AUDIT.verify_chain(),
         "events": [e.to_public_dict() for e in events],
     }
+
+
+async def _handle_control_event(ws: WebSocket, sess: CallSession, text: str) -> bool:
+    """verdict-v2 client control events. Returns True when the session ended.
+
+    A rejected event never establishes, refreshes or clears a verdict; the
+    only effects of an admitted ``evidence_reset`` are to drop current
+    evidence and advance the epoch (the BLOCK latch is untouched).
+    """
+    def reject(reason: str, ev_id: object = None) -> dict:
+        return {"type": "event_rejected", "reason": reason, "event_id": ev_id if isinstance(ev_id, str) else None,
+                "epoch": sess.epoch, "contract_revision": v2.CONTRACT_REVISION}
+
+    try:
+        ev = json.loads(text)
+    except Exception:
+        await ws.send_json(reject("malformed"))
+        return False
+    if not isinstance(ev, dict):
+        await ws.send_json(reject("malformed"))
+        return False
+    kind = ev.get("type")
+    if kind == "resync":
+        # Read-only: reports current server policy; creates no evidence.
+        await ws.send_json(sess.policy_state())
+        return False
+    if kind != "evidence_reset":
+        await ws.send_json(reject("malformed", ev.get("event_id")))
+        return False
+    reason = ev.get("reason")
+    if reason not in v2.RESET_REASONS:
+        await ws.send_json(reject("malformed", ev.get("event_id")))
+        return False
+    ok, why = sess.gate.admit(ev)
+    if not ok:
+        await ws.send_json(reject(why or "malformed", ev.get("event_id")))
+        return False
+    if reason == "call_end":
+        sess.revoke("call_end")
+        await ws.send_json({"type": "session_closed", "session_id": sess.session_id, "reason": "call_end"})
+        await _safe_ws_close(ws, 1000, reason="call_end")
+        return True
+    sess.invalidate_evidence(str(reason))
+    await ws.send_json({**sess.policy_state(), "type": "evidence_reset_ack", "reason": reason,
+                        "event_id": ev.get("event_id")})
+    return False
 
 
 async def _safe_ws_close(ws: WebSocket, code: int, reason: str = "") -> None:
@@ -933,14 +1059,46 @@ async def stream_endpoint(ws: WebSocket) -> None:
         await _safe_ws_close(ws, 1003)
         return
 
+    async def _reject(err: v2.HandshakeError) -> None:
+        # 1007 = invalid payload data: JSON, but not an acceptable handshake.
+        await ws.send_json(err.to_message())
+        await _safe_ws_close(ws, 1007, reason=err.code)
+
+    if not isinstance(handshake, dict):
+        await _reject(v2.HandshakeError("invalid_handshake", "", "handshake must be a JSON object"))
+        return
+    try:
+        schema = v2.negotiated_schema(handshake)
+    except v2.HandshakeError as e:
+        await _reject(e)
+        return
+
     # Auth on the handshake. A browser cannot set headers on a WebSocket, so
     # the key may travel in the handshake body as "api_key"; a header is still
     # accepted for non-browser clients. Closed with 1008 (policy violation),
     # distinct from the 1003 above, which means "first frame was not JSON".
+    # Authentication precedes v2 validation so an unauthenticated caller learns
+    # nothing about targets or session ids.
     presented = handshake.get("api_key") or extract_secret(ws.headers)
-    claimed = _resolve_claimed_identity(str(handshake.get("claimed_identity", "")))
     try:
         key = AUTH.authenticate(presented)
+    except AuthError as e:
+        await _safe_ws_close(ws, 1008, reason=e.detail[:120])
+        return
+
+    hs2: Optional[v2.Handshake] = None
+    try:
+        if schema == 2:
+            hs2 = v2.parse_handshake_v2(handshake, anchor_user_id=ANCHOR_STATE.get("user_id"),
+                                        live_session_ids=SESSIONS.keys())
+            claimed = hs2.target.claimed_identity
+        else:
+            raw_claim = str(handshake.get("claimed_identity", ""))
+            claimed = _resolve_claimed_identity(raw_claim)
+    except v2.HandshakeError as e:
+        await _reject(e)
+        return
+    try:
         AUTH.authorize(key, "stream", "stream", acting_as=claimed or None)
     except AuthError as e:
         # Never echo the detail of a 401 back over the socket beyond its reason
@@ -948,15 +1106,29 @@ async def stream_endpoint(ws: WebSocket) -> None:
         await _safe_ws_close(ws, 1008, reason=e.detail[:120])
         return
 
-    sid = handshake.get("session_id") or f"ws-{uuid.uuid4().hex[:8]}"
-    sr = int(handshake.get("sample_rate", 16000))
-    ctx = SessionContext(
-        caller_id=str(handshake.get("caller_id", "")),
-        claimed_identity=claimed,
-        transaction_value_inr=float(handshake.get("transaction_value_inr", 0.0)),
-        origin_country=str(handshake.get("origin_country", "IN")),
-        prior_fraud_score=float(handshake.get("prior_fraud_score", 0.0)),
-    )
+    if hs2 is not None:
+        sid = hs2.session_id or f"ws-{uuid.uuid4().hex[:8]}"
+        sr = hs2.sample_rate
+        ctx = SessionContext(
+            caller_id=hs2.caller_id, claimed_identity=claimed,
+            transaction_value_inr=hs2.transaction_value_inr, origin_country=hs2.origin_country,
+            prior_fraud_score=hs2.prior_fraud_score, schema_version=2, target=hs2.target,
+        )
+    else:
+        try:
+            sid = handshake.get("session_id") or f"ws-{uuid.uuid4().hex[:8]}"
+            sr = int(handshake.get("sample_rate", 16000))
+            ctx = SessionContext(
+                caller_id=str(handshake.get("caller_id", "")),
+                claimed_identity=claimed,
+                transaction_value_inr=float(handshake.get("transaction_value_inr", 0.0)),
+                origin_country=str(handshake.get("origin_country", "IN")),
+                prior_fraud_score=float(handshake.get("prior_fraud_score", 0.0)),
+                target=v2.legacy_target(raw_claim, resolved=claimed),
+            )
+        except (TypeError, ValueError, OverflowError):
+            await _reject(v2.HandshakeError("invalid_handshake", "", "handshake field has the wrong type"))
+            return
     sess = CallSession(sid, ctx, audit=AUDIT, pipeline=PIPELINE)
     sess.set_sample_rate(sr)
     SESSIONS[sid] = sess
@@ -966,7 +1138,12 @@ async def stream_endpoint(ws: WebSocket) -> None:
     # Without this, grading a challenge over REST afterwards is impossible.
     # Clients must accept this non-verdict message before verdicts arrive;
     # it carries no tier/risk_score so verdict parsers skip it by shape.
-    await ws.send_json({"type": "session_ack", "session_id": sid, "sample_rate": sr})
+    ack: dict = {"type": "session_ack", "session_id": sid, "sample_rate": sr}
+    if hs2 is not None:
+        ack.update({"verdict_schema": 2, "contract_revision": v2.CONTRACT_REVISION, "epoch": sess.epoch,
+                    "required_sample_rate": v2.REQUIRED_SAMPLE_RATE, "target": hs2.target.to_dict(),
+                    "provisional": v2.PROVISIONAL})
+    await ws.send_json(ack)
 
     try:
         while True:
@@ -981,6 +1158,18 @@ async def stream_endpoint(ws: WebSocket) -> None:
                 break
             data: Optional[bytes] = msg.get("bytes")
             if data is None:
+                # Text frames after the handshake are control events, v2 only
+                # (legacy sessions ignore them exactly as before).
+                if schema == 2 and msg.get("text") is not None:
+                    if await _handle_control_event(ws, sess, msg["text"]):
+                        break
+                continue
+            if schema == 2 and len(data) % 2 != 0:
+                # A truncated int16 frame cannot be scored, and must not shift
+                # the byte alignment of the stream. Never produces a verdict.
+                await ws.send_json({"type": "error", "code": "malformed_frame",
+                                    "detail": "binary frame length must be even (int16 PCM)",
+                                    "epoch": sess.epoch})
                 continue
             # interpret as int16 PCM mono
             pcm = np.frombuffer(data, dtype=np.int16)
@@ -988,18 +1177,21 @@ async def stream_endpoint(ws: WebSocket) -> None:
                 continue
             result = sess.push_chunk(pcm)
             if result is not None:
-                await ws.send_json({
-                    "timestamp_ms": result.timestamp_ms,
-                    "risk_score": result.risk,
-                    "p_spoof": result.p_spoof,
-                    "tier": result.tier,
-                    "metrics": result.metrics,
-                    "trigger_challenge": result.trigger_challenge,
-                    "interlock_active": result.interlock_active,
-                    "receipt_hash": result.receipt_hash,
-                    "challenge": result.challenge,
-                    "semantic": result.semantic,
-                })
+                if schema == 2:
+                    await ws.send_json(result.verdict_v2)
+                else:
+                    await ws.send_json({
+                        "timestamp_ms": result.timestamp_ms,
+                        "risk_score": result.risk,
+                        "p_spoof": result.p_spoof,
+                        "tier": result.tier,
+                        "metrics": result.metrics,
+                        "trigger_challenge": result.trigger_challenge,
+                        "interlock_active": result.interlock_active,
+                        "receipt_hash": result.receipt_hash,
+                        "challenge": result.challenge,
+                        "semantic": result.semantic,
+                    })
 
                 # Parallel semantic (ASR + keyword) pass on this window's raw
                 # audio — fire-and-forget in a worker thread so a slow/absent
@@ -1010,12 +1202,16 @@ async def stream_endpoint(ws: WebSocket) -> None:
                 if pending is not None:
                     window_pcm, window_sr = pending
 
-                    async def _run_semantic(sess=sess, window_pcm=window_pcm, window_sr=window_sr) -> None:
+                    async def _run_semantic(sess=sess, window_pcm=window_pcm, window_sr=window_sr,
+                                            epoch=sess.epoch) -> None:
                         try:
                             semantic_result = await asyncio.to_thread(
                                 SEMANTIC_SIGNAL.analyze_window, window_pcm, window_sr
                             )
-                            sess.update_semantic(semantic_result)
+                            # A late callback from before an evidence reset
+                            # must not refresh the new epoch's context.
+                            if sess.epoch == epoch:
+                                sess.update_semantic(semantic_result)
                         except Exception:
                             pass  # advisory signal only — never disrupt the session
 
@@ -1037,6 +1233,7 @@ async def stream_endpoint(ws: WebSocket) -> None:
                                 if isinstance(result.challenge, dict)
                                 else None
                             ),
+                            verdict=result.verdict_v2,
                         )
                     )
     except Exception as e:

@@ -1,5 +1,5 @@
 """Python SDK for the VaniRakshak HTTP/WS API."""
 
-from .client import VaniRakshakClient, Verdict
+from .client import HandshakeRejected, StreamClient, VaniRakshakClient, Verdict, parse_verdict
 
-__all__ = ["VaniRakshakClient", "Verdict"]
+__all__ = ["HandshakeRejected", "StreamClient", "VaniRakshakClient", "Verdict", "parse_verdict"]

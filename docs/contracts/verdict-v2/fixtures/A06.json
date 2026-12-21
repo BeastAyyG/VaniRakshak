@@ -1,0 +1,272 @@
+{
+  "fixture_id": "A06",
+  "contract_revision": "verdict-v2.r1",
+  "title": "Malformed, nonfinite, out-of-range, duplicate, late and wrong-peer events",
+  "rule": "None of them can establish, refresh or clear a verdict. Invalid handshakes are rejected before a session exists.",
+  "steps": [
+    {
+      "kind": "gate",
+      "name": "control_events",
+      "config": {
+        "peer_id": "peer-a",
+        "epoch": 2
+      },
+      "events": [
+        {
+          "event": {
+            "event_id": "e1",
+            "epoch": 2,
+            "peer_id": "peer-a",
+            "reason": "mute"
+          },
+          "expect": "ok"
+        },
+        {
+          "event": {
+            "event_id": "e1",
+            "epoch": 2,
+            "peer_id": "peer-a",
+            "reason": "mute"
+          },
+          "expect": "duplicate"
+        },
+        {
+          "event": {
+            "event_id": "e2",
+            "epoch": 1,
+            "peer_id": "peer-a"
+          },
+          "expect": "late"
+        },
+        {
+          "event": {
+            "event_id": "e3",
+            "epoch": 9,
+            "peer_id": "peer-a"
+          },
+          "expect": "out_of_range"
+        },
+        {
+          "event": {
+            "event_id": "e4",
+            "epoch": 2,
+            "peer_id": "peer-b"
+          },
+          "expect": "wrong_peer"
+        },
+        {
+          "event": {
+            "event_id": "e5",
+            "epoch": 2
+          },
+          "expect": "wrong_peer"
+        },
+        {
+          "event": {
+            "event_id": "e6",
+            "epoch": 2,
+            "peer_id": "peer-a",
+            "client_ts_ms": "NaN"
+          },
+          "expect": "nonfinite"
+        },
+        {
+          "event": {
+            "event_id": "e7",
+            "epoch": true,
+            "peer_id": "peer-a"
+          },
+          "expect": "malformed"
+        },
+        {
+          "event": {
+            "epoch": 2,
+            "peer_id": "peer-a"
+          },
+          "expect": "malformed"
+        },
+        {
+          "event": {
+            "event_id": "bad id!",
+            "epoch": 2,
+            "peer_id": "peer-a"
+          },
+          "expect": "malformed"
+        },
+        {
+          "event": "not-an-object",
+          "expect": "malformed"
+        }
+      ]
+    },
+    {
+      "kind": "handshake",
+      "name": "sample_rate_8000",
+      "anchor_user_id": null,
+      "live_session_ids": [],
+      "input": {
+        "sample_rate": 8000
+      },
+      "expect": {
+        "error": "sample_rate_unsupported",
+        "field": "sample_rate",
+        "required_sample_rate": 16000
+      }
+    },
+    {
+      "kind": "handshake",
+      "name": "sample_rate_missing",
+      "anchor_user_id": null,
+      "live_session_ids": [],
+      "input": {},
+      "expect": {
+        "error": "invalid_handshake",
+        "field": "sample_rate"
+      }
+    },
+    {
+      "kind": "handshake",
+      "name": "sample_rate_float",
+      "anchor_user_id": null,
+      "live_session_ids": [],
+      "input": {
+        "sample_rate": 16000.0
+      },
+      "expect": {
+        "error": "invalid_handshake",
+        "field": "sample_rate"
+      }
+    },
+    {
+      "kind": "handshake",
+      "name": "sample_rate_bool",
+      "anchor_user_id": null,
+      "live_session_ids": [],
+      "input": {
+        "sample_rate": true
+      },
+      "expect": {
+        "error": "invalid_handshake",
+        "field": "sample_rate"
+      }
+    },
+    {
+      "kind": "handshake",
+      "name": "prior_fraud_out_of_range",
+      "anchor_user_id": null,
+      "live_session_ids": [],
+      "input": {
+        "sample_rate": 16000,
+        "prior_fraud_score": 2
+      },
+      "expect": {
+        "error": "invalid_handshake",
+        "field": "prior_fraud_score"
+      }
+    },
+    {
+      "kind": "handshake",
+      "name": "negative_transaction",
+      "anchor_user_id": null,
+      "live_session_ids": [],
+      "input": {
+        "sample_rate": 16000,
+        "transaction_value_inr": -1
+      },
+      "expect": {
+        "error": "invalid_handshake",
+        "field": "transaction_value_inr"
+      }
+    },
+    {
+      "kind": "handshake",
+      "name": "session_id_in_use",
+      "anchor_user_id": null,
+      "live_session_ids": [
+        "dup-1"
+      ],
+      "input": {
+        "sample_rate": 16000,
+        "session_id": "dup-1"
+      },
+      "expect": {
+        "error": "session_id_in_use",
+        "field": "session_id"
+      }
+    },
+    {
+      "kind": "handshake",
+      "name": "session_id_bad_chars",
+      "anchor_user_id": null,
+      "live_session_ids": [],
+      "input": {
+        "sample_rate": 16000,
+        "session_id": "a b/../c"
+      },
+      "expect": {
+        "error": "invalid_handshake",
+        "field": "session_id"
+      }
+    },
+    {
+      "kind": "negotiate",
+      "name": "unsupported_schema",
+      "input": {
+        "protocol": {
+          "verdict_schema": 3
+        }
+      },
+      "expect": {
+        "error": "unsupported_schema",
+        "field": "protocol.verdict_schema"
+      }
+    },
+    {
+      "kind": "negotiate",
+      "name": "no_protocol_is_legacy",
+      "input": {},
+      "expect": {
+        "schema": 1
+      }
+    },
+    {
+      "kind": "negotiate",
+      "name": "schema_2",
+      "input": {
+        "protocol": {
+          "verdict_schema": 2
+        }
+      },
+      "expect": {
+        "schema": 2
+      }
+    },
+    {
+      "kind": "client_parse",
+      "name": "v2_missing_policy_fails_closed",
+      "message": {
+        "type": "verdict",
+        "schema_version": 2,
+        "acoustic": {
+          "status": "available"
+        }
+      },
+      "expect": {
+        "parse_error": "malformed_v2_verdict:KeyError",
+        "action": "UNASSESSED",
+        "authorized": false
+      }
+    },
+    {
+      "kind": "client_parse",
+      "name": "legacy_missing_tier_is_not_a_verdict",
+      "message": {
+        "risk_score": 1.0
+      },
+      "expect": {
+        "none": true
+      }
+    }
+  ],
+  "invariants": []
+}

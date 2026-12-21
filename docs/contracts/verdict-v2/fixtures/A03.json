@@ -1,0 +1,120 @@
+{
+  "fixture_id": "A03",
+  "contract_revision": "verdict-v2.r1",
+  "title": "Strong voice match cannot suppress acoustic suspicion",
+  "rule": "Both results are shown. With the optional provisional acoustic floor enabled, a matched voice cannot keep the action at ALLOW. The floor is disabled by default (no approved boundary).",
+  "steps": [
+    {
+      "kind": "evidence",
+      "name": "matched_floor_disabled",
+      "input": {
+        "cm_llr": -2.0,
+        "quality": {
+          "duration_s": 4.04,
+          "rms_dbfs": -22.0,
+          "speech_ratio": 0.8,
+          "snr_db": 20.0
+        },
+        "detector_kind": "trained",
+        "detector_name": "CMModelAASIST",
+        "target": {
+          "selection": "explicit",
+          "user_id": "target-a"
+        },
+        "similarity": 0.95,
+        "enrolled": true,
+        "synthetic_backend": false,
+        "legacy_tier": "ALLOW",
+        "risk_score": 15.0,
+        "override": null,
+        "latched": false,
+        "latch_reason": null,
+        "latch_since_seq": null,
+        "acoustic_challenge_at": null
+      },
+      "expect": {
+        "acoustic": {
+          "status": "available",
+          "score": 0.8808,
+          "cm_llr": -2.0,
+          "calibrated": false,
+          "label": null,
+          "reason": null,
+          "score_kind": "cm_logistic_uncalibrated"
+        },
+        "identity": {
+          "status": "matched",
+          "similarity": 0.95
+        },
+        "policy": {
+          "action": "ALLOW",
+          "thresholds": {
+            "acoustic_challenge_at": null,
+            "provisional": true
+          }
+        }
+      }
+    },
+    {
+      "kind": "evidence",
+      "name": "matched_floor_enabled_for_evaluation",
+      "input": {
+        "cm_llr": -2.0,
+        "quality": {
+          "duration_s": 4.04,
+          "rms_dbfs": -22.0,
+          "speech_ratio": 0.8,
+          "snr_db": 20.0
+        },
+        "detector_kind": "trained",
+        "detector_name": "CMModelAASIST",
+        "target": {
+          "selection": "explicit",
+          "user_id": "target-a"
+        },
+        "similarity": 0.95,
+        "enrolled": true,
+        "synthetic_backend": false,
+        "legacy_tier": "ALLOW",
+        "risk_score": 15.0,
+        "override": null,
+        "latched": false,
+        "latch_reason": null,
+        "latch_since_seq": null,
+        "acoustic_challenge_at": 0.5
+      },
+      "expect": {
+        "acoustic": {
+          "status": "available",
+          "score": 0.8808,
+          "cm_llr": -2.0,
+          "calibrated": false,
+          "label": null,
+          "reason": null,
+          "score_kind": "cm_logistic_uncalibrated"
+        },
+        "identity": {
+          "status": "matched",
+          "similarity": 0.95
+        },
+        "policy": {
+          "action": "CHALLENGE",
+          "authorizes": false,
+          "reasons": [
+            "acoustic_suspicion_floor"
+          ]
+        }
+      }
+    }
+  ],
+  "invariants": [
+    {
+      "type": "equal_across",
+      "path": "acoustic",
+      "steps": [
+        "matched_floor_disabled",
+        "matched_floor_enabled_for_evaluation"
+      ]
+    }
+  ]
+}

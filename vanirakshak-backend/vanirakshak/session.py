@@ -21,6 +21,7 @@ from .detectors.pipeline import DetectionPipeline
 from .risk.fusion import RiskFusionEngine, RiskDecision
 from .challenge.engine import ChallengeEngine, Challenge
 from .challenge.transcribe import CHALLENGE_TRANSCRIBER, ChallengeTranscriber
+from . import verdict_v2 as v2
 
 
 @dataclass
@@ -31,6 +32,12 @@ class SessionContext:
     origin_country: str = "IN"
     prior_fraud_score: float = 0.0  # 0-1, comes from CRM
     metadata: Dict[str, str] = field(default_factory=dict)
+    # verdict-v2 (issue #28). ``schema_version`` 1 keeps the legacy wire shape;
+    # ``target`` is the explicit selection (None -> derived from claimed_identity);
+    # ``live`` is False for one-shot uploads, whose verdicts do not expire.
+    schema_version: int = 1
+    target: Optional[v2.TargetSelection] = None
+    live: bool = True
 
     def risk_weight(self) -> float:
         w = 0.0
@@ -72,6 +79,9 @@ class ChunkResult:
     receipt_hash: str
     challenge: Optional[dict] = None  # only present the first time a challenge fires
     semantic: Dict[str, object] = field(default_factory=lambda: dict(_SEMANTIC_IDLE))
+    # verdict-v2 envelope for this window (always built; only emitted to
+    # clients that negotiated schema 2).
+    verdict_v2: Optional[dict] = None
 
 
 class CallSession:
@@ -136,6 +146,62 @@ class CallSession:
         # non-blocking, advisory signal rather than a bottleneck.
         self._semantic_state: Dict[str, object] = dict(_SEMANTIC_IDLE)
         self._pending_window: Optional[np.ndarray] = None
+        # verdict-v2 state: evidence epoch (bumped by invalidate_evidence), a
+        # per-session verdict sequence, the one-way BLOCK latch's provenance,
+        # and the gate that admits client control events.
+        self._epoch = 1
+        self._seq = 0
+        self._latch_reason: Optional[str] = None
+        self._latch_since_seq: Optional[int] = None
+        self._last_env: Optional[dict] = None
+        self.gate = v2.EventGate(peer_id=(context.target.peer_id if context.target else None), epoch=self._epoch)
+
+    @property
+    def epoch(self) -> int:
+        return self._epoch
+
+    def target(self) -> v2.TargetSelection:
+        if self.context.target is not None:
+            return self.context.target
+        return v2.legacy_target(self.context.claimed_identity, resolved=self.context.claimed_identity)
+
+    def invalidate_evidence(self, reason: str) -> int:
+        """Drop all current acoustic evidence (mute, gap, loss, replacement,
+        reconnect). Buffered audio, the fusion EMA, the pending ASR window and
+        response-audio windows are cleared and the epoch advances, so a fresh
+        full window is required before the next verdict. The BLOCK latch is
+        NOT cleared: only an authoritative resolution may clear it."""
+        self.buffer.wipe()
+        self.fusion.reset()
+        self._pending_window = None
+        self._challenge_windows = []
+        self._challenge_audio = []
+        self._challenge_audio_samples = 0
+        self._challenge_streak = 0
+        self._semantic_state = dict(_SEMANTIC_IDLE)
+        self._last_env = None
+        self._epoch += 1
+        self.gate.epoch = self._epoch
+        return self._epoch
+
+    def policy_state(self) -> dict:
+        """Authoritative server action for a client resync. With no current
+        evidence the action is UNASSESSED (never ALLOW); a latch still holds."""
+        if self._last_env is not None:
+            policy = dict(self._last_env["policy"])
+        else:
+            policy = v2.idle_policy(latched=self._blocked, latch_reason=self._latch_reason,
+                                    latch_since_seq=self._latch_since_seq)
+        return {
+            "type": "policy_state",
+            "schema_version": v2.SCHEMA_VERSION,
+            "contract_revision": v2.CONTRACT_REVISION,
+            "session_id": self.session_id,
+            "epoch": self._epoch,
+            "last_seq": self._seq,
+            "fresh_window_required": self._last_env is None,
+            "policy": policy,
+        }
 
     @property
     def blocked(self) -> bool:
@@ -240,7 +306,12 @@ class CallSession:
 
         # block logic: if BLOCK, latch
         if decision.tier == "BLOCK":
+            if not self._blocked:
+                self._latch_reason = decision.override or "tier_block"
+                self._latch_since_seq = self._seq + 1
             self._blocked = True
+
+        env = self._build_envelope(window, wr, decision)
 
         ev = self.audit.append(
             session_id=self.session_id,
@@ -252,7 +323,9 @@ class CallSession:
                 **decision.features,
                 **({f"override_{decision.override}": 1.0} if decision.override else {}),
             },
+            verdict=v2.audit_summary(env),
         )
+        env["receipt_hash"] = ev.receipt_hash
 
         cr = ChunkResult(
             timestamp_ms=int(time.time() * 1000),
@@ -281,8 +354,46 @@ class CallSession:
             semantic=dict(self._semantic_state),
         )
         cr.metrics["codec_guess"] = wr.codec_guess
+        env["legacy"]["metrics"] = cr.metrics
+        env["challenge"] = cr.challenge
+        env["semantic"] = cr.semantic
+        cr.verdict_v2 = env
+        self._last_env = env
         self._history.append(cr)
         return cr
+
+    def _build_envelope(self, window: np.ndarray, wr, decision) -> dict:
+        """verdict-v2 envelope. The acoustic block is built from the detector
+        output and the audio window alone; identity and policy are built
+        separately and never feed back into it."""
+        self._seq += 1
+        cm = getattr(self.pipeline, "cm", None)
+        acoustic = v2.build_acoustic(
+            wr.cm_score,
+            v2.measure_window(window, self._sr, wr.snr_db),
+            v2.detector_kind(cm),
+            type(cm).__name__,
+        )
+        identity = v2.build_identity(self.target(), wr.asv_score, bool(wr.asv_enrolled),
+                                     bool(self.pipeline.asv_is_synthetic))
+        policy = v2.build_policy(
+            legacy_tier=decision.tier, risk_score=decision.risk, override=decision.override,
+            acoustic_status=acoustic["status"], latched=self._blocked, latch_reason=self._latch_reason,
+            latch_since_seq=self._latch_since_seq, interlock_active=self._blocked,
+            challenge_open=self._active_challenge is not None,
+            acoustic_score=acoustic["score"], acoustic_challenge_at=v2.acoustic_challenge_at_from_env(),
+        )
+        return v2.build_envelope(
+            session_id=self.session_id, seq=self._seq, epoch=self._epoch,
+            issued_at_ms=int(time.time() * 1000),
+            live=self.context.live, window_samples=int(window.size), sample_rate=self._sr,
+            acoustic=acoustic, identity=identity, policy=policy,
+            legacy={"risk_score": decision.risk, "p_spoof": decision.p_spoof, "tier": decision.tier,
+                    "p_spoof_semantics": "legacy_fused_posterior_not_acoustic", "metrics": {}},
+            context={"risk_weight": round(self.context.risk_weight(), 4),
+                     "semantic_risk": round(float(self._semantic_state.get("semantic_risk", 0.0) or 0.0), 4)},
+            challenge=None, semantic=None, receipt_hash="",
+        )
 
     def pop_pending_window(self) -> Optional[tuple[np.ndarray, int]]:
         """Consume the raw audio for the window just scored, for async ASR.

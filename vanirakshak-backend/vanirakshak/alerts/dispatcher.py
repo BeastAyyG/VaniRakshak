@@ -79,8 +79,40 @@ def build_alert_payload(
     interlock_active: bool,
     receipt_hash: str,
     challenge_phrase: Optional[str] = None,
+    verdict: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
-    """Shape of the alert body sent to the gateway."""
+    """Shape of the alert body sent to the gateway.
+
+    ``risk``/``tier`` keep their legacy meaning (fused score, fused tier).
+    ``verdict`` is the optional verdict-v2 envelope for the same window; when
+    given, the alert carries a compact, separate ``evidence`` block so a
+    consumer never has to infer acoustic or identity facts from ``tier``.
+    """
+    body = _legacy_alert_payload(session_id, risk, tier, interlock_active, receipt_hash, challenge_phrase)
+    if verdict is not None:
+        a, i, p = verdict["acoustic"], verdict["identity"], verdict["policy"]
+        body["evidence"] = {
+            "schema_version": verdict["schema_version"],
+            "contract_revision": verdict["contract_revision"],
+            "seq": verdict["seq"],
+            "epoch": verdict["epoch"],
+            "acoustic": {"status": a["status"], "score": a["score"], "reason": a["reason"],
+                         "calibrated": a["calibrated"]},
+            "identity": {"status": i["status"], "similarity": i["similarity"],
+                         "target_selection": i["target"]["selection"]},
+            "policy": {"action": p["action"], "latched": p["latch"]["active"], "reasons": p["reasons"]},
+        }
+    return body
+
+
+def _legacy_alert_payload(
+    session_id: str,
+    risk: float,
+    tier: str,
+    interlock_active: bool,
+    receipt_hash: str,
+    challenge_phrase: Optional[str],
+) -> Dict[str, Any]:
     return {
         "source": "vanirakshak",
         "session_id": session_id,

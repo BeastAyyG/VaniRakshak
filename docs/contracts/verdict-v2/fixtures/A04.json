@@ -1,0 +1,366 @@
+{
+  "fixture_id": "A04",
+  "contract_revision": "verdict-v2.r1",
+  "title": "Silence, too little speech, poor audio, unavailable or stub detector",
+  "rule": "A reason, no acoustic percentage, no reassurance (never ALLOW).",
+  "steps": [
+    {
+      "kind": "evidence",
+      "name": "silence",
+      "input": {
+        "cm_llr": -2.0,
+        "quality": {
+          "duration_s": 4.04,
+          "rms_dbfs": -80.0,
+          "speech_ratio": 0.0,
+          "snr_db": 20.0
+        },
+        "detector_kind": "trained",
+        "detector_name": "CMModelAASIST",
+        "target": {
+          "selection": "explicit",
+          "user_id": "target-a"
+        },
+        "similarity": 0.8,
+        "enrolled": true,
+        "synthetic_backend": false,
+        "legacy_tier": "ALLOW",
+        "risk_score": 20.0,
+        "override": null,
+        "latched": false,
+        "latch_reason": null,
+        "latch_since_seq": null,
+        "acoustic_challenge_at": null
+      },
+      "expect": {
+        "acoustic": {
+          "status": "unavailable",
+          "score": null,
+          "cm_llr": null,
+          "label": null,
+          "reason": "silence"
+        },
+        "policy": {
+          "action": "UNASSESSED",
+          "authorizes": false
+        }
+      }
+    },
+    {
+      "kind": "evidence",
+      "name": "digital_silence",
+      "input": {
+        "cm_llr": -2.0,
+        "quality": {
+          "duration_s": 4.04,
+          "rms_dbfs": null,
+          "speech_ratio": 0.0,
+          "snr_db": 20.0
+        },
+        "detector_kind": "trained",
+        "detector_name": "CMModelAASIST",
+        "target": {
+          "selection": "explicit",
+          "user_id": "target-a"
+        },
+        "similarity": 0.8,
+        "enrolled": true,
+        "synthetic_backend": false,
+        "legacy_tier": "ALLOW",
+        "risk_score": 20.0,
+        "override": null,
+        "latched": false,
+        "latch_reason": null,
+        "latch_since_seq": null,
+        "acoustic_challenge_at": null
+      },
+      "expect": {
+        "acoustic": {
+          "status": "unavailable",
+          "score": null,
+          "reason": "silence"
+        },
+        "policy": {
+          "action": "UNASSESSED",
+          "authorizes": false
+        }
+      }
+    },
+    {
+      "kind": "evidence",
+      "name": "too_little_speech",
+      "input": {
+        "cm_llr": -2.0,
+        "quality": {
+          "duration_s": 4.04,
+          "rms_dbfs": -22.0,
+          "speech_ratio": 0.1,
+          "snr_db": 20.0
+        },
+        "detector_kind": "trained",
+        "detector_name": "CMModelAASIST",
+        "target": {
+          "selection": "explicit",
+          "user_id": "target-a"
+        },
+        "similarity": 0.8,
+        "enrolled": true,
+        "synthetic_backend": false,
+        "legacy_tier": "ALLOW",
+        "risk_score": 20.0,
+        "override": null,
+        "latched": false,
+        "latch_reason": null,
+        "latch_since_seq": null,
+        "acoustic_challenge_at": null
+      },
+      "expect": {
+        "acoustic": {
+          "status": "unavailable",
+          "score": null,
+          "reason": "insufficient_speech"
+        },
+        "policy": {
+          "action": "UNASSESSED",
+          "authorizes": false
+        }
+      }
+    },
+    {
+      "kind": "evidence",
+      "name": "too_few_speech_seconds",
+      "input": {
+        "cm_llr": -2.0,
+        "quality": {
+          "duration_s": 4.04,
+          "rms_dbfs": -22.0,
+          "speech_ratio": 0.2,
+          "snr_db": 20.0
+        },
+        "detector_kind": "trained",
+        "detector_name": "CMModelAASIST",
+        "target": {
+          "selection": "explicit",
+          "user_id": "target-a"
+        },
+        "similarity": 0.8,
+        "enrolled": true,
+        "synthetic_backend": false,
+        "legacy_tier": "ALLOW",
+        "risk_score": 20.0,
+        "override": null,
+        "latched": false,
+        "latch_reason": null,
+        "latch_since_seq": null,
+        "acoustic_challenge_at": null
+      },
+      "expect": {
+        "acoustic": {
+          "status": "unavailable",
+          "score": null,
+          "reason": "insufficient_speech"
+        },
+        "policy": {
+          "action": "UNASSESSED",
+          "authorizes": false
+        }
+      }
+    },
+    {
+      "kind": "evidence",
+      "name": "poor_audio",
+      "input": {
+        "cm_llr": -2.0,
+        "quality": {
+          "duration_s": 4.04,
+          "rms_dbfs": -22.0,
+          "speech_ratio": 0.8,
+          "snr_db": 2.0
+        },
+        "detector_kind": "trained",
+        "detector_name": "CMModelAASIST",
+        "target": {
+          "selection": "explicit",
+          "user_id": "target-a"
+        },
+        "similarity": 0.8,
+        "enrolled": true,
+        "synthetic_backend": false,
+        "legacy_tier": "ALLOW",
+        "risk_score": 20.0,
+        "override": null,
+        "latched": false,
+        "latch_reason": null,
+        "latch_since_seq": null,
+        "acoustic_challenge_at": null
+      },
+      "expect": {
+        "acoustic": {
+          "status": "unavailable",
+          "score": null,
+          "reason": "poor_audio_quality"
+        },
+        "policy": {
+          "action": "UNASSESSED",
+          "authorizes": false
+        }
+      }
+    },
+    {
+      "kind": "evidence",
+      "name": "detector_nonfinite",
+      "input": {
+        "cm_llr": null,
+        "quality": {
+          "duration_s": 4.04,
+          "rms_dbfs": -22.0,
+          "speech_ratio": 0.8,
+          "snr_db": 20.0
+        },
+        "detector_kind": "trained",
+        "detector_name": "CMModelAASIST",
+        "target": {
+          "selection": "explicit",
+          "user_id": "target-a"
+        },
+        "similarity": 0.8,
+        "enrolled": true,
+        "synthetic_backend": false,
+        "legacy_tier": "ALLOW",
+        "risk_score": 20.0,
+        "override": null,
+        "latched": false,
+        "latch_reason": null,
+        "latch_since_seq": null,
+        "acoustic_challenge_at": null
+      },
+      "expect": {
+        "acoustic": {
+          "status": "unavailable",
+          "score": null,
+          "reason": "detector_nonfinite"
+        },
+        "policy": {
+          "action": "UNASSESSED",
+          "authorizes": false
+        }
+      }
+    },
+    {
+      "kind": "evidence",
+      "name": "no_window",
+      "input": {
+        "cm_llr": -2.0,
+        "quality": null,
+        "detector_kind": "trained",
+        "detector_name": "CMModelAASIST",
+        "target": {
+          "selection": "explicit",
+          "user_id": "target-a"
+        },
+        "similarity": 0.8,
+        "enrolled": true,
+        "synthetic_backend": false,
+        "legacy_tier": "ALLOW",
+        "risk_score": 20.0,
+        "override": null,
+        "latched": false,
+        "latch_reason": null,
+        "latch_since_seq": null,
+        "acoustic_challenge_at": null
+      },
+      "expect": {
+        "acoustic": {
+          "status": "unavailable",
+          "score": null,
+          "reason": "no_window"
+        },
+        "policy": {
+          "action": "UNASSESSED",
+          "authorizes": false
+        }
+      }
+    },
+    {
+      "kind": "evidence",
+      "name": "stub_detector",
+      "input": {
+        "cm_llr": -2.0,
+        "quality": {
+          "duration_s": 4.04,
+          "rms_dbfs": -22.0,
+          "speech_ratio": 0.8,
+          "snr_db": 20.0
+        },
+        "detector_kind": "heuristic_stub",
+        "detector_name": "CMModel",
+        "target": {
+          "selection": "explicit",
+          "user_id": "target-a"
+        },
+        "similarity": 0.8,
+        "enrolled": true,
+        "synthetic_backend": false,
+        "legacy_tier": "ALLOW",
+        "risk_score": 20.0,
+        "override": null,
+        "latched": false,
+        "latch_reason": null,
+        "latch_since_seq": null,
+        "acoustic_challenge_at": null
+      },
+      "expect": {
+        "acoustic": {
+          "status": "simulated",
+          "score": null,
+          "cm_llr": null,
+          "reason": "stub_detector"
+        },
+        "policy": {
+          "action": "UNASSESSED",
+          "authorizes": false
+        }
+      }
+    },
+    {
+      "kind": "evidence",
+      "name": "unavailable_does_not_hide_escalation",
+      "input": {
+        "cm_llr": -2.0,
+        "quality": {
+          "duration_s": 4.04,
+          "rms_dbfs": -80.0,
+          "speech_ratio": 0.0,
+          "snr_db": 20.0
+        },
+        "detector_kind": "trained",
+        "detector_name": "CMModelAASIST",
+        "target": {
+          "selection": "explicit",
+          "user_id": "target-a"
+        },
+        "similarity": 0.8,
+        "enrolled": true,
+        "synthetic_backend": false,
+        "legacy_tier": "CHALLENGE",
+        "risk_score": 50.0,
+        "override": null,
+        "latched": false,
+        "latch_reason": null,
+        "latch_since_seq": null,
+        "acoustic_challenge_at": null
+      },
+      "expect": {
+        "acoustic": {
+          "status": "unavailable",
+          "score": null,
+          "reason": "silence"
+        },
+        "policy": {
+          "action": "CHALLENGE"
+        }
+      }
+    }
+  ],
+  "invariants": []
+}

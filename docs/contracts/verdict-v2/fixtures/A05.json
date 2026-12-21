@@ -1,0 +1,289 @@
+{
+  "fixture_id": "A05",
+  "contract_revision": "verdict-v2.r1",
+  "title": "Missing claim, fallback anchor, unenrolled and simulated ASV stay distinct",
+  "rule": "No claim never verifies an anchor; manual identity verification never supplies acoustic evidence.",
+  "steps": [
+    {
+      "kind": "evidence",
+      "name": "missing_claim",
+      "input": {
+        "cm_llr": -2.0,
+        "quality": {
+          "duration_s": 4.04,
+          "rms_dbfs": -22.0,
+          "speech_ratio": 0.8,
+          "snr_db": 20.0
+        },
+        "detector_kind": "trained",
+        "detector_name": "CMModelAASIST",
+        "target": {
+          "selection": "none",
+          "user_id": ""
+        },
+        "similarity": 0.5,
+        "enrolled": false,
+        "synthetic_backend": false,
+        "legacy_tier": "ALLOW",
+        "risk_score": 20.0,
+        "override": null,
+        "latched": false,
+        "latch_reason": null,
+        "latch_since_seq": null,
+        "acoustic_challenge_at": null
+      },
+      "expect": {
+        "identity": {
+          "status": "no_target",
+          "similarity": null,
+          "target": {
+            "selection": "none",
+            "user_id": null,
+            "peer_verified": false
+          }
+        }
+      }
+    },
+    {
+      "kind": "evidence",
+      "name": "loaded_fallback_anchor",
+      "input": {
+        "cm_llr": -2.0,
+        "quality": {
+          "duration_s": 4.04,
+          "rms_dbfs": -22.0,
+          "speech_ratio": 0.8,
+          "snr_db": 20.0
+        },
+        "detector_kind": "trained",
+        "detector_name": "CMModelAASIST",
+        "target": {
+          "selection": "server_default_anchor",
+          "user_id": "anchor-1"
+        },
+        "similarity": 0.8,
+        "enrolled": true,
+        "synthetic_backend": false,
+        "legacy_tier": "ALLOW",
+        "risk_score": 20.0,
+        "override": null,
+        "latched": false,
+        "latch_reason": null,
+        "latch_since_seq": null,
+        "acoustic_challenge_at": null
+      },
+      "expect": {
+        "identity": {
+          "status": "matched",
+          "similarity": 0.8,
+          "target": {
+            "selection": "server_default_anchor",
+            "user_id": "anchor-1",
+            "peer_verified": false
+          }
+        }
+      }
+    },
+    {
+      "kind": "evidence",
+      "name": "confirmed_unenrolled",
+      "input": {
+        "cm_llr": -2.0,
+        "quality": {
+          "duration_s": 4.04,
+          "rms_dbfs": -22.0,
+          "speech_ratio": 0.8,
+          "snr_db": 20.0
+        },
+        "detector_kind": "trained",
+        "detector_name": "CMModelAASIST",
+        "target": {
+          "selection": "explicit",
+          "user_id": "ghost"
+        },
+        "similarity": 0.5,
+        "enrolled": false,
+        "synthetic_backend": false,
+        "legacy_tier": "ALLOW",
+        "risk_score": 20.0,
+        "override": null,
+        "latched": false,
+        "latch_reason": null,
+        "latch_since_seq": null,
+        "acoustic_challenge_at": null
+      },
+      "expect": {
+        "identity": {
+          "status": "unenrolled",
+          "similarity": null,
+          "reason": "target_not_enrolled"
+        }
+      }
+    },
+    {
+      "kind": "evidence",
+      "name": "simulated_asv",
+      "input": {
+        "cm_llr": -2.0,
+        "quality": {
+          "duration_s": 4.04,
+          "rms_dbfs": -22.0,
+          "speech_ratio": 0.8,
+          "snr_db": 20.0
+        },
+        "detector_kind": "trained",
+        "detector_name": "CMModelAASIST",
+        "target": {
+          "selection": "explicit",
+          "user_id": "target-a"
+        },
+        "similarity": 0.99,
+        "enrolled": true,
+        "synthetic_backend": true,
+        "legacy_tier": "ALLOW",
+        "risk_score": 20.0,
+        "override": null,
+        "latched": false,
+        "latch_reason": null,
+        "latch_since_seq": null,
+        "acoustic_challenge_at": null
+      },
+      "expect": {
+        "identity": {
+          "status": "simulated",
+          "similarity": null,
+          "reason": "synthetic_asv_backend",
+          "backend": "synthetic"
+        }
+      }
+    },
+    {
+      "kind": "handshake",
+      "name": "blank_claim_is_not_anchor",
+      "anchor_user_id": "anchor-1",
+      "live_session_ids": [],
+      "input": {
+        "sample_rate": 16000,
+        "claimed_identity": ""
+      },
+      "expect": {
+        "ok": true,
+        "target.selection": "none",
+        "target.user_id": ""
+      }
+    },
+    {
+      "kind": "handshake",
+      "name": "legacy_claim_field_rejected_in_v2",
+      "anchor_user_id": "anchor-1",
+      "live_session_ids": [],
+      "input": {
+        "sample_rate": 16000,
+        "claimed_identity": "someone"
+      },
+      "expect": {
+        "error": "invalid_handshake",
+        "field": "target"
+      }
+    },
+    {
+      "kind": "handshake",
+      "name": "explicit_blank_user_rejected",
+      "anchor_user_id": "anchor-1",
+      "live_session_ids": [],
+      "input": {
+        "sample_rate": 16000,
+        "target": {
+          "mode": "explicit",
+          "user_id": "  "
+        }
+      },
+      "expect": {
+        "error": "invalid_handshake",
+        "field": "target.user_id"
+      }
+    },
+    {
+      "kind": "handshake",
+      "name": "default_anchor_requires_loaded_anchor",
+      "anchor_user_id": null,
+      "live_session_ids": [],
+      "input": {
+        "sample_rate": 16000,
+        "target": {
+          "mode": "server_default_anchor"
+        }
+      },
+      "expect": {
+        "error": "target_unavailable",
+        "field": "target.mode"
+      }
+    },
+    {
+      "kind": "handshake",
+      "name": "default_anchor_is_labelled",
+      "anchor_user_id": "anchor-1",
+      "live_session_ids": [],
+      "input": {
+        "sample_rate": 16000,
+        "target": {
+          "mode": "server_default_anchor"
+        }
+      },
+      "expect": {
+        "ok": true,
+        "target.selection": "server_default_anchor",
+        "target.user_id": "anchor-1"
+      }
+    },
+    {
+      "kind": "client_parse",
+      "name": "legacy_only_evidence_acoustic_unavailable",
+      "message": {
+        "timestamp_ms": 1,
+        "risk_score": 10.0,
+        "p_spoof": 0.1,
+        "tier": "ALLOW",
+        "metrics": {
+          "asv_consistency": 0.9,
+          "asv_evaluated": true,
+          "asv_synthetic": false
+        },
+        "trigger_challenge": false,
+        "interlock_active": false,
+        "receipt_hash": "h",
+        "challenge": null
+      },
+      "expect": {
+        "schema_version": 1,
+        "acoustic.status": "unavailable",
+        "acoustic.reason": "legacy_only_evidence",
+        "acoustic.score": null,
+        "identity.status": "unavailable",
+        "authorized": false
+      }
+    }
+  ],
+  "invariants": [
+    {
+      "type": "equal_across",
+      "path": "acoustic",
+      "steps": [
+        "missing_claim",
+        "loaded_fallback_anchor",
+        "confirmed_unenrolled",
+        "simulated_asv"
+      ]
+    },
+    {
+      "type": "all_distinct",
+      "path": "identity.status",
+      "steps": [
+        "missing_claim",
+        "loaded_fallback_anchor",
+        "confirmed_unenrolled",
+        "simulated_asv"
+      ]
+    }
+  ]
+}
