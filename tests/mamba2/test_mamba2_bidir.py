@@ -37,16 +37,22 @@ def _feats(b=2, t=20, seed=1):
     return [torch.randn(b, t, 768, generator=g) for _ in range(12)]
 
 
-def test_config_metadata_marks_unvalidated_and_unpinned():
+def test_config_metadata_marks_unvalidated_with_immutable_pins():
     c = M.CANDIDATE_CONFIG
-    assert c["status"] == "unvalidated" and c["upstream_revision"] is None
+    assert c["status"] == "unvalidated"
+    assert c["upstream_revision"] == "a14b1dff0454a3bc27d9eb31355dc01e4b2490ec"
+    assert c["causal_conv1d_revision"] == "cd81f0413cad2fc1e6f17e785ac39f59aae690cd"
+    assert (c["upstream_version"], c["causal_conv1d_version"]) == ("v2.3.2.post1", "v1.7.0")
+    assert c["platform_cuda_compatibility"] == "untested" and c["real_kernel_execution"] == "untested"
     assert (c["d_model"], c["d_state"], c["d_conv"], c["expand"], c["headdim"]) == (64, 64, 4, 2, 64)
     assert c["logit_order"] == ("spoof", "genuine")
 
 
 def test_environment_report_is_read_only_and_reports_no_kernel_here():
     r = M.environment_report()
-    assert r["upstream_revision_pinned"] is False
+    assert r["upstream_revision_pinned"] is True
+    assert r["pinned_mamba_ssm"] == M.CANDIDATE_CONFIG["upstream_revision"]
+    assert r["real_kernel_execution"] == "untested" and r["platform_cuda_compatibility"] == "untested"
     assert set(r) >= {"torch", "cuda_available", "mamba_ssm", "causal_conv1d", "real_kernel_importable"}
 
 

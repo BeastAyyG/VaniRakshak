@@ -12,11 +12,19 @@ Status: **unvalidated plumbing**. The real Mamba-2 kernel has not been run. No t
 
 Construction without `mamba_ssm` raises `ImportError`; via E's registry, an unregistered head raises `HeadNotRegisteredError`. No substitute SSM exists. A fake block is injectable only through `block_factory` and lives in the tests as `_TestOnlyCausalFakeBlock`.
 
+## Pinned dependencies (official, retrieved 2026-12-21; not installed, not run)
+| Package | Tag | Commit | Release |
+|---|---|---|---|
+| mamba-ssm | v2.3.2.post1 | `a14b1dff0454a3bc27d9eb31355dc01e4b2490ec` | https://github.com/state-spaces/mamba/releases/tag/v2.3.2.post1 |
+| causal-conv1d | v1.7.0 | `cd81f0413cad2fc1e6f17e785ac39f59aae690cd` | https://github.com/Dao-AILab/causal-conv1d/releases/tag/v1.7.0 |
+
+`ml/requirements-mamba2.txt` carries `git+https` URLs at these exact commits. Platform/CUDA compatibility (Windows vs WSL/Linux, Blackwell build, wheel or source build) and real kernel execution are **untested**. The pin makes the spec structurally complete; it does not validate the kernel.
+
 ## Blockers
 | ID | Blocker | Owner |
 |---|---|---|
-| B1 | Draft names the upstream repo but pins no immutable revision (nor causal-conv1d/triton/torch builds). Not invented here. | Sign-off of docs/20 (E/coordinator) |
-| B2 | Merge operation over the 12 layers is unspecified. Used attentive merge matching the AASIST-L control as an **assumption**. | E/F |
+| B1 | ~~No immutable pin~~ Resolved 2026-12-21 (see Pinned dependencies). Still open: torch CUDA build and triton version for the target, and platform/CUDA compatibility of the pins (untested). | G on target |
+| B2 | ~~Merge unspecified~~ Resolved per coordinator: E's protocol uses a learned softmax layer merge matching AASIST-L. This matches the head's implementation. E's harness at d7bb83a has not changed, so this is recorded from the coordinator, not from a file in that revision. | closed |
 | B3 | No CUDA PyTorch (installed torch 2.14.0+cpu), no `mamba_ssm`, `causal_conv1d`, `triton`. Mamba-2 fused kernels are CUDA-only. | Compute approval |
 | B4 | Real-kernel padding invariance, gradients, tiny train-only fit, throughput, memory, latency untested. Draft notes padding may change results in branch-specific kernels. | G after B1-B3 |
 | B5 | E's registry is not on `main`; registry tests skip on this branch and were run against `d7bb83a`. | E |
@@ -26,14 +34,14 @@ Construction without `mamba_ssm` raises `ImportError`; via E's registry, an unre
 Windows, Python 3.12.10, GPU NVIDIA GeForce RTX 5060 Laptop (8151 MiB), driver 621.01 (CUDA UMD 13.5), torch 2.14.0+cpu (CUDA build none, `cuda.is_available()` False), torchaudio 2.11.0, transformers 5.16.1, numpy 2.5.4. `mamba_ssm`, `causal_conv1d`, `triton` not installed. Mixed-precision and kernel support: unknown/untested.
 
 ## Environment checklist for a future pilot (each item recorded in the run manifest)
-1. Pinned immutable upstream commits (B1) and a CUDA torch build supporting the GPU architecture (Blackwell needs a matching build); fused kernels import and run on the target.
+1. Install the pinned commits below and a CUDA torch build supporting the GPU architecture (Blackwell needs a matching build); fused kernels import and run on the target.
 2. Driver/CUDA/WSL or native Linux, framework, kernel and precision (fp32 first, then intended mixed precision) versions.
 3. Forward/backward and save/reload in fp32, then peak VRAM.
 4. Confirm the exact config is accepted by the kernel; no silent fallback to a reference implementation (`uses_real_kernel` must be True; log kernel path).
 5. Real-kernel tests: shape, valid reversal, padding invariance (compare against unpadded and per-clip runs), finite gradients, tiny train-only overfit, export/reload parity.
 
 ## Stop conditions
-Stop and report if: upstream revision unpinned; kernel import fails or falls back; padding invariance fails on the real kernel (use length buckets or per-clip inference per the draft, then re-sign); non-finite logits or gradients; any data leaves the approved train split; E's protocol or F's control are unsigned; compute is unapproved.
+Stop and report if: installed packages differ from the pinned commits; kernel import fails or falls back; padding invariance fails on the real kernel (use length buckets or per-clip inference per the draft, then re-sign); non-finite logits or gradients; any data leaves the approved train split; E's protocol or F's control are unsigned; compute is unapproved.
 
 ## Future pilot procedure (not authorized)
 After E's signed protocol, F's credible control and separate compute approval: one development-only seed-42 pilot on E's cached features, using E's export/loader, reporting head size, memory, throughput and end-to-end latency with attributable costs. Export raw predictions to H. Then request the six runs. No test-set tuning. A negative or inconclusive result is reported as such.

@@ -1,12 +1,12 @@
 """Bidirectional Mamba-2 head candidate (issue #34, track/mamba-2). UNVALIDATED.
 
-Status: specification plumbing only. The real Mamba-2 kernel has not been run, no
-upstream revision is pinned (see docs/22-mamba2-candidate.md) and no trained weights
-exist. Nothing here is a candidate result.
+Status: specification plumbing only. The real Mamba-2 kernel has not been run, upstream
+revisions are pinned but platform/CUDA compatibility is untested (see
+docs/22-mamba2-candidate.md) and no trained weights exist. Nothing here is a candidate result.
 
 Architecture (draft preregistration docs/20, PR #27):
   12 WavLM hidden states (B,T,768) -> learned softmax layer merge (zero init = mean,
-  same contract as the AASIST-L control, ASSUMPTION pending E/F sign-off)
+  same contract as the AASIST-L control; E's protocol uses this merge)
   -> Linear 768->64 -> LayerNorm -> forward Mamba-2 and an independent backward
   Mamba-2 over VALID frames only (valid frames reversed, original order restored)
   -> concat (128) -> Linear 128->64 -> residual add -> zero padded frames
@@ -47,7 +47,16 @@ CANDIDATE_CONFIG: Dict[str, Any] = {
     "headdim": 64,
     "upstream_package": "mamba-ssm",
     "upstream_module": "mamba_ssm.modules.mamba2.Mamba2",
-    "upstream_revision": None,  # BLOCKER: draft does not pin an immutable revision
+    "upstream_version": "v2.3.2.post1",
+    "upstream_revision": "a14b1dff0454a3bc27d9eb31355dc01e4b2490ec",
+    "upstream_release_url": "https://github.com/state-spaces/mamba/releases/tag/v2.3.2.post1",
+    "causal_conv1d_package": "causal-conv1d",
+    "causal_conv1d_version": "v1.7.0",
+    "causal_conv1d_revision": "cd81f0413cad2fc1e6f17e785ac39f59aae690cd",
+    "causal_conv1d_release_url": "https://github.com/Dao-AILab/causal-conv1d/releases/tag/v1.7.0",
+    "layer_merge": "learned softmax (zero init), matches AASIST-L control per E's protocol",
+    "platform_cuda_compatibility": "untested",
+    "real_kernel_execution": "untested",
     "logit_order": ("spoof", "genuine"),
 }
 
@@ -57,8 +66,9 @@ def _real_mamba2_block() -> nn.Module:
     if importlib.util.find_spec("mamba_ssm") is None:
         raise ImportError(
             "mamba2_bidir needs the upstream `mamba_ssm` package (Mamba2 block) which is not "
-            "installed. Pin an immutable upstream revision per docs/22-mamba2-candidate.md and "
-            "install it in the isolated Mamba environment. No substitute SSM is provided.")
+            "installed. Install the pinned revisions from ml/requirements-mamba2.txt "
+            "(docs/22-mamba2-candidate.md) in the isolated Mamba environment. "
+            "No substitute SSM is provided.")
     from mamba_ssm.modules.mamba2 import Mamba2  # type: ignore
 
     c = CANDIDATE_CONFIG
@@ -194,4 +204,8 @@ def environment_report() -> Dict[str, Any]:
         "triton": ver("triton"),
         "real_kernel_importable": importlib.util.find_spec("mamba_ssm") is not None,
         "upstream_revision_pinned": CANDIDATE_CONFIG["upstream_revision"] is not None,
+        "pinned_mamba_ssm": CANDIDATE_CONFIG["upstream_revision"],
+        "pinned_causal_conv1d": CANDIDATE_CONFIG["causal_conv1d_revision"],
+        "platform_cuda_compatibility": CANDIDATE_CONFIG["platform_cuda_compatibility"],
+        "real_kernel_execution": CANDIDATE_CONFIG["real_kernel_execution"],
     }
