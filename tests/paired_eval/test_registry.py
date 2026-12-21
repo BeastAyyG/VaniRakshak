@@ -228,3 +228,47 @@ def test_score_decision_polarity_and_ties():
         score_from_logits(float("nan"), 1.0)
     with pytest.raises(ValueError):
         calibrate_threshold([1.0, float("inf")])
+
+
+# ---- layer merge serialisation ---------------------------------------------------------------
+
+def test_payload_carries_the_protocol_layer_merge_and_zero_init_head_is_uniform(aasist_payload):
+    assert aasist_payload["layer_merge"] == P.layer_merge
+    w = aasist_payload["state_dict"]["merge.weights"]
+    assert tuple(w.shape) == (12,) and torch.count_nonzero(w) == 0  # fresh head: exact uniform mean
+    assert torch.allclose(torch.softmax(w, 0), torch.full((12,), 1 / 12))
+    assert R.load_head(aasist_payload, P).module.merge.weights.shape == (12,)
+
+
+def test_payload_with_a_different_merge_is_rejected(aasist_payload):
+    for edit in (lambda m: m.__setitem__("init", "random"), lambda m: m.__setitem__("kind", "last_layer"),
+                 lambda m: m.__setitem__("hidden_state_indices", [5])):
+        lm = copy.deepcopy(aasist_payload["layer_merge"])
+        edit(lm)
+        with pytest.raises(R.RegistryError, match="layer_merge"):
+            R.load_head(dict(aasist_payload, layer_merge=lm), P)
+    p = dict(aasist_payload)
+    p.pop("layer_merge")
+    with pytest.raises(R.RegistryError, match="missing"):
+        R.load_head(p, P)
+
+
+def test_mamba_head_must_carry_the_same_merge_and_a_12_weight_vector():
+    class WithMerge(StubMamba2):
+        def __init__(self, n=12):
+            super().__init__()
+            self.merge = nn.Module()
+            self.merge.weights = nn.Parameter(torch.zeros(n))
+
+        def forward(self, feats, frame_mask=None):
+            w = torch.softmax(self.merge.weights, 0).view(-1, 1, 1, 1)
+            return super().forward([sum(w[i % len(w)] * f for i, f in enumerate(feats))] * 12, frame_mask)
+
+    R.register_head_factory("mamba2_bidir", WithMerge, module_class="WithMerge")
+    payload = R.export_head(R.build_head("mamba2_bidir"), "mamba2_bidir", 42, P, {"threshold": 0.0, "calibration_id": "c"})
+    assert payload["layer_merge"] == P.layer_merge
+    assert R.load_head(payload, P).module.merge.weights.shape == (12,)
+    R.register_head_factory("mamba2_bidir", lambda: WithMerge(5), module_class="WithMerge", replace=True)
+    bad = R.export_head(R.build_head("mamba2_bidir"), "mamba2_bidir", 42, P)
+    with pytest.raises(R.RegistryError, match=r"merge.weights has shape"):
+        R.load_head(bad, P, require_calibration=False)

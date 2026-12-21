@@ -12,6 +12,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List
@@ -101,6 +102,24 @@ def validate_protocol(protocol: Dict[str, Any], require_locked: bool = False) ->
         raise ProtocolError(f"conditions.narrowband must be {EXPECTED_NARROWBAND}")
     if co["dev_calibration"] != [c for c in EXPECTED_CONDITIONS if c != "clean"]:
         raise ProtocolError("dev_calibration must be the four non-clean conditions")
+    fv = fe["revision"]["value"]
+    dv = fe["weights_digest_sha256"]["value"]
+    if fv is not None and not re.fullmatch(r"[0-9a-f]{40}", str(fv)):
+        raise ProtocolError("frontend.revision.value must be a 40-hex commit SHA")
+    if dv is not None and not re.fullmatch(r"[0-9a-f]{64}", str(dv)):
+        raise ProtocolError("frontend.weights_digest_sha256.value must be a SHA-256 hex digest")
+    if not fe.get("verification_before_use", {}).get("required"):
+        raise ProtocolError("frontend.verification_before_use.required must be true")
+    lm = fe.get("layer_merge", {})
+    if (lm.get("kind") != "softmax_over_hidden_states" or lm.get("init") != "zeros"
+            or lm.get("hidden_state_indices") != list(range(12))
+            or lm.get("applies_to") != EXPECTED_HEADS):
+        raise ProtocolError("layer_merge must be a zero-initialised softmax over hidden states 0..11 for both heads")
+    mf, ms = au.get("min_frames_for_head"), au.get("min_valid_samples_for_head")
+    if mf != 4 or ms != (mf - 1) * 320 + 400:
+        raise ProtocolError("min_valid_samples_for_head must equal (min_frames_for_head - 1) * 320 + 400 with 4 frames")
+    if "too_short_for_head" not in ro["exclusion_reasons"]:
+        raise ProtocolError("roster.exclusion_reasons must include too_short_for_head")
     if not co.get("codec_before_extraction"):
         raise ProtocolError("codec must be applied before feature extraction")
     if he["seeds"] != EXPECTED_SEEDS:
@@ -152,6 +171,8 @@ class Protocol:
     n_resamples: int
     bootstrap_seed: int
     sparse_policy: str
+    min_valid_samples_for_head: int
+    layer_merge: Dict[str, Any]
 
     @staticmethod
     def from_dict(raw: Dict[str, Any], require_locked: bool = False) -> "Protocol":
@@ -175,6 +196,8 @@ class Protocol:
             n_resamples=int(raw["uncertainty"]["n_resamples"]),
             bootstrap_seed=int(raw["uncertainty"]["seed"]),
             sparse_policy=str(raw["uncertainty"]["sparse_cell_policy"]),
+            min_valid_samples_for_head=int(raw["audio"]["min_valid_samples_for_head"]),
+            layer_merge=dict(raw["frontend"]["layer_merge"]),
         )
 
     @staticmethod

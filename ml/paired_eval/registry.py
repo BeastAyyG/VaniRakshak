@@ -69,6 +69,7 @@ HEAD_PAYLOAD_FIELDS: Dict[str, str] = {
     "state_dict": "mapping name -> tensor",
     "model_digest": "sha256 of the canonical state dict",
     "protocol_digest": "digest of the protocol the head was exported under",
+    "layer_merge": "the protocol layer_merge object (softmax over hidden states 0..11, zero init)",
     "calibration": "null or {threshold: float, calibration_id: str}",
 }
 
@@ -206,6 +207,7 @@ def export_head(module: torch.nn.Module, head_id: str, seed: int, protocol: Prot
         "state_dict": sd,
         "model_digest": state_dict_digest(sd),
         "protocol_digest": protocol.digest,
+        "layer_merge": dict(protocol.layer_merge),
         "calibration": cal,
     }
 
@@ -246,6 +248,8 @@ def load_head(payload: Mapping[str, Any], protocol: Protocol, expected_head_id: 
         raise RegistryError("exactly two logits ordered (spoof, genuine) are required")
     if payload["seed"] not in protocol.seeds:
         raise RegistryError(f"seed {payload['seed']!r} not in protocol seeds")
+    if payload["layer_merge"] != protocol.layer_merge:
+        raise RegistryError("layer_merge differs from the protocol (both heads must use the same merge)")
     if require_protocol_digest and payload["protocol_digest"] != protocol.digest:
         raise RegistryError("payload was exported under a different protocol digest")
     sd = payload["state_dict"]
@@ -259,6 +263,9 @@ def load_head(payload: Mapping[str, Any], protocol: Protocol, expected_head_id: 
         module.load_state_dict(dict(sd), strict=True)
     except RuntimeError as e:
         raise RegistryError(f"state_dict does not fit {head_id!r}: {str(e).splitlines()[0]}") from None
+    mw = getattr(getattr(module, "merge", None), "weights", None)
+    if mw is not None and tuple(mw.shape) != (len(protocol.hidden_indices),):
+        raise RegistryError(f"merge.weights has shape {tuple(mw.shape)}, expected (12,)")
     module.eval()
     _probe(module, protocol)
 

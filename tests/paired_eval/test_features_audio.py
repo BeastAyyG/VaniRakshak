@@ -7,6 +7,7 @@ from ml.paired_eval import audio_guard as A
 from ml.paired_eval import features as F
 from tests.paired_eval.synth import small_protocol
 
+PIN_REV = "4c66d4806a428f2e922ccfa1a962776e232d487b"
 P = small_protocol()
 T = P.raw["frontend"]["frames_per_window"]
 
@@ -182,8 +183,13 @@ def test_cache_rejects_bad_tensors_and_unpinned_frontend_when_required(tmp_path)
         cache.put(c, np.zeros((1, T, 768), np.float16))
     with pytest.raises(F.CacheError, match="non-finite"):
         cache.put(c, np.full((12, T, 768), np.nan, np.float32))
+    assert F.contract(P, "clean", "a" * 64, require_pinned=True)["frontend_revision"] == PIN_REV
+    import copy
+    from ml.paired_eval.protocol import Protocol, load_protocol
+    raw = copy.deepcopy(load_protocol())
+    raw["frontend"]["revision"]["value"] = None
     with pytest.raises(F.CacheError, match="not pinned"):
-        F.contract(P, "clean", "a" * 64, require_pinned=True)
+        F.contract(Protocol.from_dict(raw), "clean", "a" * 64, require_pinned=True)
     with pytest.raises(F.CacheError, match="shape"):
         F.extract_condition(win(), "clean", P, lambda x: np.zeros((1, T, 768)), fake_codec)
     with pytest.raises(F.CacheError, match="non-finite"):

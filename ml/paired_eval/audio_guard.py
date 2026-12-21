@@ -16,6 +16,17 @@ import numpy as np
 SAMPLE_RATE = 16000
 WINDOW_SAMPLES = 64000
 FRAMES_PER_WINDOW = 199
+MIN_FRAMES_FOR_HEAD = 4
+MIN_VALID_SAMPLES_FOR_HEAD = (MIN_FRAMES_FOR_HEAD - 1) * 320 + 400  # 1,360
+
+
+def head_eligible(valid_samples: int) -> bool:
+    """True when the clip has enough valid audio for every head (>= 4 WavLM frames).
+
+    ``frame_mask`` keeps one frame for very short clips only so it is never empty;
+    it does not make such a clip scorable. The roster must exclude them (too_short_for_head).
+    """
+    return valid_samples >= MIN_VALID_SAMPLES_FOR_HEAD
 
 
 class AudioLoadError(RuntimeError):

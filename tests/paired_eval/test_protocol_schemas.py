@@ -1,7 +1,10 @@
 import copy
 import json
+from pathlib import Path
 
 import pytest
+
+REPO = Path(__file__).resolve().parents[2]
 
 from ml.paired_eval.protocol import (Protocol, ProtocolError, load_protocol, loads_strict, protocol_digest,
                                      unsettled_fields, validate_protocol)
@@ -24,13 +27,92 @@ def test_protocol_loads_and_pins_required_fields():
     assert len(p.digest) == 64 and p.digest == protocol_digest(load_protocol())
 
 
-def test_unpinned_values_are_not_invented_and_lock_is_refused():
+REV = "4c66d4806a428f2e922ccfa1a962776e232d487b"
+DIG = "3bb273a6ace99408b50cfc81afdbb7ef2de02da2eab0234e18db608ce692fe51"
+
+
+def test_wavlm_pin_is_recorded_with_sources_and_verification_still_required():
+    fe = load_protocol()["frontend"]
+    assert fe["repo"] == "microsoft/wavlm-base-plus"
+    assert fe["revision"]["value"] == REV and fe["revision"]["status"] == "pinned"
+    assert fe["weights_digest_sha256"]["value"] == DIG and fe["weights_digest_sha256"]["file"] == "pytorch_model.bin"
+    assert fe["revision"]["retrieved"] == "2026-12-21"
+    assert "https://huggingface.co/api/models/microsoft/wavlm-base-plus" in fe["revision"]["source_urls"]
+    assert any(u.endswith("/tree/main") for u in fe["weights_digest_sha256"]["source_urls"])
+    assert fe["verification_before_use"]["required"] is True
+    md = (REPO / "docs" / "evaluation" / "paired-protocol-v1.md").read_text(encoding="utf-8")
+    assert REV in md and DIG in md and "/tree/main" in md
+
+
+@pytest.mark.parametrize("path,value", [("revision", "main"), ("revision", REV[:-1]), ("revision", REV.upper()),
+                                        ("weights_digest_sha256", "abc"), ("weights_digest_sha256", DIG + "0")])
+def test_malformed_pin_rejected(path, value):
+    raw = copy.deepcopy(load_protocol())
+    raw["frontend"][path]["value"] = value
+    with pytest.raises(ProtocolError):
+        validate_protocol(raw)
+
+
+def test_pin_verification_flag_cannot_be_dropped():
+    raw = copy.deepcopy(load_protocol())
+    raw["frontend"]["verification_before_use"]["required"] = False
+    with pytest.raises(ProtocolError, match="verification_before_use"):
+        validate_protocol(raw)
+
+
+def test_layer_merge_decision_is_pinned_serialised_and_not_an_approval():
     raw = load_protocol()
-    assert raw["frontend"]["revision"]["value"] is None
-    assert raw["frontend"]["weights_digest_sha256"]["value"] is None
+    lm = raw["frontend"]["layer_merge"]
+    assert lm["kind"] == "softmax_over_hidden_states" and lm["init"] == "zeros"
+    assert lm["hidden_state_indices"] == list(range(12)) and lm["applies_to"] == ["aasist_l", "mamba2_bidir"]
+    assert lm["status"] == "technical_choice" and "not owner approval" in lm["approval"]
+    assert Protocol.from_dict(raw).layer_merge == lm
+    # round trips through canonical JSON unchanged, and a change alters the protocol digest
+    assert loads_strict(json.dumps(lm)) == lm
+    other = copy.deepcopy(raw)
+    other["frontend"]["layer_merge"]["note"] = "x"
+    assert protocol_digest(other) != protocol_digest(raw)
+    for edit in (lambda m: m.__setitem__("init", "random"), lambda m: m.__setitem__("kind", "mean"),
+                 lambda m: m.__setitem__("hidden_state_indices", [5]),
+                 lambda m: m.__setitem__("applies_to", ["aasist_l"])):
+        bad = copy.deepcopy(raw)
+        edit(bad["frontend"]["layer_merge"])
+        with pytest.raises(ProtocolError, match="layer_merge"):
+            validate_protocol(bad)
+
+
+def test_signoff_budgets_gates_and_bootstrap_remain_proposed_and_lock_is_refused():
+    raw = load_protocol()
     assert raw["approval"]["status"] == "proposed" and raw["approval"]["owner_signoff"] is None
+    for section in ("roster", "uncertainty", "budgets"):
+        assert raw[section]["status"] == "proposed"
+    assert raw["metrics"]["decision_gate"]["status"] == "proposed"
     bad = unsettled_fields(raw)
-    assert "frontend.revision" in bad and "approval" in bad and "uncertainty" in bad
+    assert "<root>" in bad and "approval" in bad and "uncertainty" in bad and "budgets" in bad
+    assert "frontend.revision" not in bad and "frontend.weights_digest_sha256" not in bad  # resolved
+    with pytest.raises(ProtocolError, match="not locked"):
+        validate_protocol(raw, require_locked=True)
+    # even with every status flipped to settled, a missing sign-off still refuses a lock
+    done = copy.deepcopy(raw)
+
+    def settle(n):
+        if isinstance(n, dict):
+            if n.get("status") in ("proposed", "pending", "draft_unlocked"):
+                n["status"] = "approved"
+            for v in n.values():
+                settle(v)
+        elif isinstance(n, list):
+            for v in n:
+                settle(v)
+    settle(done)
+    with pytest.raises(ProtocolError, match="owner_signoff"):
+        validate_protocol(done, require_locked=True)
+
+
+def test_unsettled_listing_still_names_open_items():
+    raw = load_protocol()
+    bad = unsettled_fields(raw)
+    assert "approval" in bad and "uncertainty" in bad
     with pytest.raises(ProtocolError, match="not locked"):
         validate_protocol(raw, require_locked=True)
 
@@ -171,3 +253,71 @@ def test_jsonl_roundtrip_and_nonfinite_rejected():
         read_jsonl("[1,2]\n")
     with pytest.raises(ValueError):
         dumps_jsonl([{"x": float("nan")}])
+
+
+# ---- too_short_for_head (F: AASIST-L needs >= 4 frames = 1,360 samples) -------------------
+
+def _set_valid(rows, tid, n, **kw):
+    for r in rows:
+        if r["trial_id"] == tid:
+            r.update(window_end=n, valid_samples=n, **kw)
+
+
+def test_short_clip_threshold_matches_the_frame_formula():
+    from ml.paired_eval.audio_guard import MIN_FRAMES_FOR_HEAD, MIN_VALID_SAMPLES_FOR_HEAD, head_eligible
+    assert MIN_FRAMES_FOR_HEAD == 4 and MIN_VALID_SAMPLES_FOR_HEAD == 1360 == P.min_valid_samples_for_head
+    assert (1360 - 400) // 320 + 1 == 4 and (1359 - 400) // 320 + 1 == 3
+    assert head_eligible(1360) and not head_eligible(1359)
+
+
+def test_too_short_for_head_is_a_declared_exclusion():
+    assert "too_short_for_head" in P.exclusion_reasons
+    rows = roster()
+    _set_valid(rows, "lb0", 1359, eligible=False, exclusion_reason="too_short_for_head")
+    ro = validate_roster(rows, P)
+    assert "lb0" not in ro.trial_ids("lock") and "lb0" in ro.trial_ids("lock", eligible_only=False)
+
+
+def test_exactly_1360_samples_is_eligible():
+    rows = roster()
+    _set_valid(rows, "lb0", 1360)
+    assert "lb0" in validate_roster(rows, P).trial_ids("lock")
+
+
+def test_short_eligible_trial_rejected():
+    rows = roster()
+    _set_valid(rows, "lb0", 1359)
+    with pytest.raises(SchemaError, match="too_short_for_head"):
+        validate_roster(rows, P)
+
+
+def test_too_short_reason_on_a_long_enough_trial_rejected():
+    rows = roster()
+    _set_valid(rows, "lb0", 1360, eligible=False, exclusion_reason="too_short_for_head")
+    with pytest.raises(SchemaError, match="not allowed"):
+        validate_roster(rows, P)
+    rows = roster()
+    for r in rows:
+        if r["trial_id"] == "lb0":
+            r.update(eligible=False, exclusion_reason="too_short_for_head")  # still 64,000 samples
+    with pytest.raises(SchemaError, match="not allowed"):
+        validate_roster(rows, P)
+
+
+def test_protocol_without_the_reason_or_wrong_floor_is_invalid():
+    raw = copy.deepcopy(load_protocol())
+    raw["roster"]["exclusion_reasons"].remove("too_short_for_head")
+    with pytest.raises(ProtocolError, match="too_short_for_head"):
+        validate_protocol(raw)
+    raw = copy.deepcopy(load_protocol())
+    raw["audio"]["min_valid_samples_for_head"] = 400
+    with pytest.raises(ProtocolError, match="1360|320"):
+        validate_protocol(raw)
+
+
+def test_frame_mask_stays_explicit_and_never_makes_a_short_clip_eligible():
+    from ml.paired_eval.audio_guard import frame_mask, head_eligible
+    m = frame_mask(500)
+    assert m.sum() == 1 and not head_eligible(500)  # never empty, still not scorable
+    assert frame_mask(1360).sum() == 4 and frame_mask(1359).sum() == 3
+    assert load_protocol()["audio"]["mask_policy"].startswith("frame_mask() always keeps at least one frame")

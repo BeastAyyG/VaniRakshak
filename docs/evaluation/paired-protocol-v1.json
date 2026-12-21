@@ -15,14 +15,44 @@
   },
   "frontend": {
     "repo": "microsoft/wavlm-base-plus",
-    "revision": {"status": "pending", "value": null, "note": "Pin the exact Hugging Face commit SHA before locking. Not invented here."},
-    "weights_digest_sha256": {"status": "pending", "value": null, "note": "SHA-256 of the pinned weights file. Pending."},
+    "revision": {
+      "status": "pinned",
+      "value": "4c66d4806a428f2e922ccfa1a962776e232d487b",
+      "retrieved": "2026-12-21",
+      "source_urls": ["https://huggingface.co/api/models/microsoft/wavlm-base-plus", "https://huggingface.co/api/models/microsoft/wavlm-base-plus/tree/main"],
+      "note": "Public Hugging Face model commit read from the API on 2026-12-21. No weights were downloaded when it was recorded."
+    },
+    "weights_digest_sha256": {
+      "status": "pinned",
+      "value": "3bb273a6ace99408b50cfc81afdbb7ef2de02da2eab0234e18db608ce692fe51",
+      "file": "pytorch_model.bin",
+      "digest_kind": "Git LFS oid (SHA-256) from the /tree/main listing",
+      "retrieved": "2026-12-21",
+      "source_urls": ["https://huggingface.co/api/models/microsoft/wavlm-base-plus/tree/main"]
+    },
+    "verification_before_use": {
+      "required": true,
+      "rule": "Before any extraction, download the weights at the pinned commit, compute the SHA-256 of pytorch_model.bin and refuse to run unless it equals weights_digest_sha256.value. Nothing in this repository has downloaded or verified the weights yet."
+    },
     "hidden_state_indices": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11],
     "hidden_state_indices_note": "Index 0 is the embedding output, so 0..11 is the embedding plus transformer layers 1-11. Matches select_wavlm_features(merge_layers=12).",
     "hidden_width": 768,
     "frames_per_window": 199,
     "frames_per_window_note": "floor((64000 - 400) / 320) + 1 for the WavLM convolutional stack",
-    "frozen": true
+    "frozen": true,
+    "layer_merge": {
+      "status": "technical_choice",
+      "approval": "not owner approval; a technical decision to keep the comparison head-only and paired",
+      "kind": "softmax_over_hidden_states",
+      "hidden_state_indices": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11],
+      "weights": "one learned scalar per hidden state, shape (12,), softmax-normalised, shared across frames and channels",
+      "init": "zeros",
+      "init_note": "zero weights make the initial softmax exactly the uniform mean",
+      "applies_to": ["aasist_l", "mamba2_bidir"],
+      "parity": "both heads use the same merge, the same zero initialisation, read the same 12 cached tensors, and train under the same optimiser, learning-rate, weight-decay, epoch and seed rules",
+      "state_dict_name": "merge.weights",
+      "note": "Matches AASISTLHead(merge_layers=12) / AttentiveMerging. G's candidate must implement the same merge in front of its sequence model."
+    }
   },
   "audio": {
     "channels": 1,
@@ -31,7 +61,11 @@
     "window_seconds": 4.0,
     "crop": "centre crop when longer than the window (evaluation); training may use seeded random crop",
     "pad": "zero-pad on the right when shorter; the number of valid samples is recorded",
-    "mask": "frame mask derived from valid_samples; padded frames are excluded from pooling",
+    "mask": "frame mask derived from valid_samples; padded frames are excluded from pooling by heads that accept a mask",
+    "mask_policy": "frame_mask() always keeps at least one frame so it never returns an empty mask. It does not make a short clip scorable: head eligibility is decided by the roster (min_frames_for_head).",
+    "min_frames_for_head": 4,
+    "min_valid_samples_for_head": 1360,
+    "min_frames_note": "F found AASIST-L needs at least 4 frames. Frames = floor((valid_samples - 400) / 320) + 1, so 4 frames need (4 - 1) * 320 + 400 = 1,360 valid samples. The same floor applies to both heads so the roster stays paired.",
     "normalization": "per-window zero mean and unit variance computed over the valid samples only, applied before padding; skipped when std <= 1e-6",
     "normalization_note": "Proposed. Differs from ml/extract_cm_features.py, which normalises after padding. Do not mix caches across this rule.",
     "load_failure_policy": "fail closed: a failed load is an error or an explicit exclusion, never a zero window carrying a label",
@@ -69,7 +103,8 @@
     "attack_floor_min_groups": {"status": "proposed", "value": 20, "note": "Minimum distinct groups per cell."},
     "clean_bonafide_floor_min_n": {"status": "proposed", "value": 500},
     "below_floor_policy": "A cell below its floor is reported as ineligible with its counts and excluded from the worst-cell maximum. A cell declared in the roster with zero predictions is an incomplete cell and fails the audit.",
-    "exclusion_reasons": ["unreadable_audio", "too_short", "silent", "duplicate_content", "label_conflict", "consent_withdrawn"],
+    "exclusion_reasons": ["unreadable_audio", "too_short", "too_short_for_head", "silent", "duplicate_content", "label_conflict", "consent_withdrawn"],
+    "too_short_for_head_rule": "A trial with fewer than audio.min_valid_samples_for_head valid samples must be declared ineligible with exclusion_reason too_short_for_head. An eligible trial below that length, or too_short_for_head on a long enough trial, is a roster error.",
     "exclusion_rule": "Exclusions are declared in the roster with a reason from this list before scoring. Unplanned missing predictions are failures, not exclusions."
   },
   "heads": {

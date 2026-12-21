@@ -157,6 +157,13 @@ def validate_trial_record(rec: Mapping[str, Any], protocol: Protocol) -> None:
             raise SchemaError(f"{what}: eligible trials must not carry an exclusion_reason")
     elif reason not in protocol.exclusion_reasons:
         raise SchemaError(f"{what}: exclusion_reason {reason!r} is not in the protocol list")
+    short = v < protocol.min_valid_samples_for_head
+    if rec["eligible"] and short:
+        raise SchemaError(
+            f"{what}: {v} valid samples is below the head minimum "
+            f"{protocol.min_valid_samples_for_head}; declare exclusion_reason too_short_for_head")
+    if reason == "too_short_for_head" and not short:
+        raise SchemaError(f"{what}: too_short_for_head is not allowed with {v} valid samples")
 
 
 class Roster:
