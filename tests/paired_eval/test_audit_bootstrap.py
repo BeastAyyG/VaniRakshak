@@ -46,7 +46,7 @@ def test_clean_run_passes_and_independently_matches_a_direct_count():
             rows = [r for r in LOCK if (r["head_id"], r["seed"], r["condition"], r["attack_id"]) == ("aasist_l", 42, cond, atk)]
             worst = max(worst, sum(decide(r["score"], thr) == "genuine" for r in rows) / len(rows))
     assert m["worst_narrowband"]["rate"] == worst
-    assert rep.warnings and any("unapproved" in w for w in rep.warnings)
+    assert not any("unapproved" in w for w in rep.warnings)
 
 
 def test_auditor_does_not_trust_exported_decisions():
@@ -60,7 +60,7 @@ def test_auditor_does_not_trust_exported_decisions():
 def test_clean_with_bootstrap_has_gate_and_interval():
     rep = run(bootstrap=True)
     assert rep.ok and rep.bootstrap["n_resamples"] == 10000
-    assert rep.gate["status"] == "proposed_unapproved"
+    assert rep.gate["status"] == "locked" and "bootstrap_lower_bound_positive" in rep.gate
     lo, hi = rep.bootstrap["improvement_pp"]["ci"]
     assert lo <= hi
 

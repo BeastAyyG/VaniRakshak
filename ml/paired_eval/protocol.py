@@ -146,8 +146,11 @@ def validate_protocol(protocol: Dict[str, Any], require_locked: bool = False) ->
         bad = unsettled_fields(protocol)
         if bad:
             raise ProtocolError("protocol is not locked; unsettled fields: " + ", ".join(bad))
-        if not protocol["approval"].get("owner_signoff"):
+        so = protocol["approval"].get("owner_signoff")
+        if not isinstance(so, dict) or not so.get("by") or not so.get("date"):
             raise ProtocolError("owner_signoff is missing")
+        if not (protocol.get("acoustic_calibration") or {}).get("rule"):
+            raise ProtocolError("acoustic_calibration.rule is missing")
 
 
 @dataclass(frozen=True)

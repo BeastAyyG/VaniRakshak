@@ -21,6 +21,7 @@ def small_protocol() -> Protocol:
     raw["roster"]["attack_floor_min_spoof_n"]["value"] = 4
     raw["roster"]["attack_floor_min_groups"]["value"] = 3
     raw["roster"]["clean_bonafide_floor_min_n"]["value"] = 6
+    raw["uncertainty"]["sparse_cell_policy"] = "exclude"  # tiny synthetic cells; v1 locks "error"
     return Protocol.from_dict(raw)
 
 

@@ -81,40 +81,50 @@ def test_layer_merge_decision_is_pinned_serialised_and_not_an_approval():
             validate_protocol(bad)
 
 
-def test_signoff_budgets_gates_and_bootstrap_remain_proposed_and_lock_is_refused():
+def test_v1_is_locked_and_loads_with_require_locked():
     raw = load_protocol()
-    assert raw["approval"]["status"] == "proposed" and raw["approval"]["owner_signoff"] is None
-    for section in ("roster", "uncertainty", "budgets"):
-        assert raw[section]["status"] == "proposed"
-    assert raw["metrics"]["decision_gate"]["status"] == "proposed"
-    bad = unsettled_fields(raw)
-    assert "<root>" in bad and "approval" in bad and "uncertainty" in bad and "budgets" in bad
-    assert "frontend.revision" not in bad and "frontend.weights_digest_sha256" not in bad  # resolved
-    with pytest.raises(ProtocolError, match="not locked"):
-        validate_protocol(raw, require_locked=True)
-    # even with every status flipped to settled, a missing sign-off still refuses a lock
-    done = copy.deepcopy(raw)
+    assert unsettled_fields(raw) == []
+    assert raw["approval"]["owner_signoff"] == {"by": "coordinator under owner delegation",
+                                                "date": "2026-12-21", "owner_review": "pending"}
+    assert Protocol.load(require_locked=True).digest == protocol_digest(raw)
+    g = raw["metrics"]["decision_gate"]
+    assert (g["mean_paired_worst_narrowband_improvement_pp_min"], g["max_clean_frr_increase_pp_per_seed"],
+            g["max_candidate_worst_narrowband_pct"], g["bootstrap_lower_bound_must_be_positive"]) == (5.0, 2.0, 50.0, True)
+    r = raw["roster"]
+    assert (r["attack_floor_min_spoof_n"]["value"], r["attack_floor_min_groups"]["value"],
+            r["clean_bonafide_floor_min_n"]["value"]) == (50, 20, 500)
+    assert raw["uncertainty"]["sparse_cell_policy"] == "error" and raw["uncertainty"]["n_resamples"] == 10000
+    assert raw["acoustic_calibration"]["deployed_boundary"] is None
 
-    def settle(n):
-        if isinstance(n, dict):
-            if n.get("status") in ("proposed", "pending", "draft_unlocked"):
-                n["status"] = "approved"
-            for v in n.values():
-                settle(v)
-        elif isinstance(n, list):
-            for v in n:
-                settle(v)
-    settle(done)
+
+@pytest.mark.parametrize("path", [
+    ("approval",), ("roster",), ("roster", "attack_floor_min_spoof_n"), ("roster", "attack_floor_min_groups"),
+    ("roster", "clean_bonafide_floor_min_n"), ("metrics", "decision_gate"), ("uncertainty",), ("budgets",),
+    ("acoustic_calibration",),
+])
+def test_any_field_reverted_to_proposed_is_refused(path):
+    bad = copy.deepcopy(load_protocol())
+    n = bad
+    for k in path:
+        n = n[k]
+    n["status"] = "proposed"
+    with pytest.raises(ProtocolError, match="not locked"):
+        validate_protocol(bad, require_locked=True)
+
+
+@pytest.mark.parametrize("signoff", [None, {}, {"by": "", "date": "2026-12-21"}, {"by": "x"}])
+def test_missing_signoff_is_refused(signoff):
+    bad = copy.deepcopy(load_protocol())
+    bad["approval"]["owner_signoff"] = signoff
     with pytest.raises(ProtocolError, match="owner_signoff"):
-        validate_protocol(done, require_locked=True)
+        validate_protocol(bad, require_locked=True)
 
 
-def test_unsettled_listing_still_names_open_items():
-    raw = load_protocol()
-    bad = unsettled_fields(raw)
-    assert "approval" in bad and "uncertainty" in bad
-    with pytest.raises(ProtocolError, match="not locked"):
-        validate_protocol(raw, require_locked=True)
+def test_acoustic_boundary_rule_is_required_for_lock():
+    bad = copy.deepcopy(load_protocol())
+    del bad["acoustic_calibration"]
+    with pytest.raises(ProtocolError, match="acoustic_calibration"):
+        validate_protocol(bad, require_locked=True)
 
 
 @pytest.mark.parametrize("edit", [

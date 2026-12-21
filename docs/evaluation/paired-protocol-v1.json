@@ -1,11 +1,11 @@
 {
   "protocol_id": "vanirakshak-paired-eval",
-  "protocol_version": "1.0.0-draft",
-  "status": "draft_unlocked",
+  "protocol_version": "1.0.0",
+  "status": "locked",
   "approval": {
-    "status": "proposed",
-    "owner_signoff": null,
-    "note": "Every field marked status=proposed or pending is unapproved. No locked evaluation may run until owner sign-off is recorded and validate_protocol(require_locked=True) passes."
+    "status": "locked",
+    "owner_signoff": {"by": "coordinator under owner delegation", "date": "2026-12-21", "owner_review": "pending"},
+    "note": "Locked by the coordinator under the owner's delegation of these decisions (master plan section 3 values where stated). The owner has not personally signed; owner_review stays pending. No locked evaluation may run unless validate_protocol(require_locked=True) passes."
   },
   "provenance": {
     "base_sha": "78680267796d5c13b9a09af1b35e5b0590c59827",
@@ -67,7 +67,7 @@
     "min_valid_samples_for_head": 1360,
     "min_frames_note": "F found AASIST-L needs at least 4 frames. Frames = floor((valid_samples - 400) / 320) + 1, so 4 frames need (4 - 1) * 320 + 400 = 1,360 valid samples. The same floor applies to both heads so the roster stays paired.",
     "normalization": "per-window zero mean and unit variance computed over the valid samples only, applied before padding; skipped when std <= 1e-6",
-    "normalization_note": "Proposed. Differs from ml/extract_cm_features.py, which normalises after padding. Do not mix caches across this rule.",
+    "normalization_note": "Locked. Differs from ml/extract_cm_features.py, which normalises after padding. Do not mix caches across this rule.",
     "load_failure_policy": "fail closed: a failed load is an error or an explicit exclusion, never a zero window carrying a label",
     "frontend_precision": "float16 on GPU, float32 on CPU; cached tensors stored as float16",
     "cache_dtype": "float16",
@@ -97,11 +97,12 @@
     "independence_unit": "group_id; codec versions of one utterance and the three seeds are never counted as independent samples"
   },
   "roster": {
-    "status": "proposed",
+    "status": "locked",
     "eligible_roster": "The frozen roster file lists every (trial_id, condition) of the lock split. Each trial must cover all five conditions. The auditor reconstructs the expected grid from the roster and never infers it from predictions.",
-    "attack_floor_min_spoof_n": {"status": "proposed", "value": 50, "note": "Minimum spoof trials per (attack, condition) cell for the cell to enter the worst-cell maximum."},
-    "attack_floor_min_groups": {"status": "proposed", "value": 20, "note": "Minimum distinct groups per cell."},
-    "clean_bonafide_floor_min_n": {"status": "proposed", "value": 500},
+    "attack_floor_min_spoof_n": {"status": "locked", "value": 50, "note": "Minimum spoof trials per (attack, condition) cell for the cell to enter the worst-cell maximum."},
+    "attack_floor_min_groups": {"status": "locked", "value": 20, "note": "Minimum distinct groups per cell."},
+    "clean_bonafide_floor_min_n": {"status": "locked", "value": 500},
+    "floor_revision_note": "The cell floors may be revised if the R42 recovery item finds the original data. That is done only as a new versioned v1.1, never by editing v1 in place.",
     "below_floor_policy": "A cell below its floor is reported as ineligible with its counts and excluded from the worst-cell maximum. A cell declared in the roster with zero predictions is an incomplete cell and fails the audit.",
     "exclusion_reasons": ["unreadable_audio", "too_short", "too_short_for_head", "silent", "duplicate_content", "label_conflict", "consent_withdrawn"],
     "too_short_for_head_rule": "A trial with fewer than audio.min_valid_samples_for_head valid samples must be declared ineligible with exclusion_reason too_short_for_head. An eligible trial below that length, or too_short_for_head on a long enough trial, is a roster error.",
@@ -123,6 +124,8 @@
     "interpolation": "linear",
     "data": "dev split only; the lock split never influences thresholds",
     "threshold_storage": "float64 reproduced exactly (Python repr round trip) together with a calibration_id",
+    "thresholds": null,
+    "thresholds_note": "Rules are locked, values are not. Per-head, per-seed thresholds stay null until a calibration run on real dev scores exists.",
     "no_transfer": "Thresholds from other heads, seeds or recipes (for example 21.9308) are never reused."
   },
   "metrics": {
@@ -132,31 +135,41 @@
     "reported_per_cell": ["numerator", "denominator", "rate"],
     "secondary": ["EER", "minDCF"],
     "decision_gate": {
-      "status": "proposed",
+      "status": "locked",
       "mean_paired_worst_narrowband_improvement_pp_min": 5.0,
       "max_clean_frr_increase_pp_per_seed": 2.0,
       "max_candidate_worst_narrowband_pct": 50.0,
-      "note": "Proposed in draft #27, unapproved."
+      "bootstrap_lower_bound_must_be_positive": true,
+      "note": "Values from master plan section 3. The candidate passes only if all four hold: mean paired worst-narrowband improvement >= 5 pp, no seed's clean-FRR increase > 2 pp, every candidate seed's worst narrowband miss < 50%, and the lower bound of the paired bootstrap interval for the improvement is above 0."
     }
   },
   "uncertainty": {
-    "status": "proposed",
+    "status": "locked",
     "method": "paired group bootstrap",
     "resampling_unit": "group_id",
     "n_resamples": 10000,
     "seed": 20260928,
     "interval": [2.5, 97.5],
-    "sparse_cell_policy": "exclude",
+    "sparse_cell_policy": "error",
     "sparse_cell_policy_options": ["exclude", "skip_resample", "error"],
-    "note": "Seeds are paired by index, not pooled as independent utterances."
+    "sparse_cell_note": "A sparse cell blocks the conclusion: the bootstrap raises instead of dropping the cell.",
+    "note": "Seeds are paired by index, not pooled as independent utterances. The bootstrap seed is fixed."
   },
   "budgets": {
-    "status": "proposed",
+    "status": "locked",
     "latency_ms_p95_per_window_head_only": 50.0,
     "peak_memory_mb_head_only": 512.0,
+    "budget_rationale": "50 ms p95 per 4 s window is about 1/80 of real time, so the head cannot be what limits a phone pipeline. 512 MB is a low-end phone ceiling for a head plus its cached 12x199x768 float16 tensor (about 3.6 MB). Both are audit warnings, not pass/fail gates, until measured on a target device. Cost is 0 because no paid compute is approved.",
     "latency_note": "Head-only forward on cached features, on the target device. End-to-end capture, network and debounce latency are a separate phone gate.",
     "cost_limit_usd": 0,
     "cost_note": "No paid compute is authorised. Raising this value needs separate owner approval."
+  },
+  "acoustic_calibration": {
+    "status": "locked",
+    "rule": "The deployed acoustic decision boundary is fitted only on a separate calibration split, disjoint by group_id, speaker_group_id and target_group_id from train, dev and lock. It is then checked per codec for reliability on held-out data. The lock split never influences it.",
+    "per_codec_reliability_check": "Each of g711u, g711a, amrnb_12k2 and amrwb_12k65 is checked on held-out data; a codec that fails its check blocks deployment of that boundary.",
+    "deployed_boundary": null,
+    "deployed_boundary_note": "Rules locked, value not. Stays null until a calibration run on that split exists. The paired-eval dev thresholds above are for comparison only and are never deployed."
   },
   "export_contract": {
     "trial_schema": "ml/paired_eval/schemas.py TRIAL_FIELDS",

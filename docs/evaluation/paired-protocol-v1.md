@@ -1,16 +1,18 @@
-# Paired evaluation protocol v1 (draft, unlocked)
+# Paired evaluation protocol v1 (locked)
 
 Issue [#32](https://github.com/BeastAyyG/VaniRakshak/issues/32) · Planning base `78680267796d5c13b9a09af1b35e5b0590c59827` · Machine-readable form: [`paired-protocol-v1.json`](paired-protocol-v1.json) · Code: `ml/paired_eval/`
 
 ## Status and limits
 
-- **Draft and unapproved.** Every field marked `status: proposed` or `pending` in the JSON needs owner sign-off. `validate_protocol(raw, require_locked=True)` refuses to run while any remain. Owner sign-off is recorded as `null`; no approval is claimed.
+- **Locked, owner has not reviewed it.** Rules are locked by the coordinator under the owner's delegation. `approval.owner_signoff` reads `{"by": "coordinator under owner delegation", "date": "2026-12-21", "owner_review": "pending"}`. The owner has not reviewed or signed this protocol. `Protocol.load(require_locked=True)` succeeds, and refuses any copy with a field reverted to `proposed`.
+- **Rules are locked, numbers that need data are not.** Per-head, per-seed thresholds and the deployed acoustic boundary stay `null` until a calibration run on real dev scores exists. Nothing here fixes a threshold value.
+- **Floors can change only through v1.1.** The cell floors (50 spoof, 20 groups, 500 clean genuine) may be revised if the R42 recovery item finds the original data. That revision is a new, versioned v1.1. v1 is never edited in place.
 - **WavLM pinned (2026-12-21), not yet verified locally.** Repo `microsoft/wavlm-base-plus`, revision `4c66d4806a428f2e922ccfa1a962776e232d487b`, `pytorch_model.bin` SHA-256 (Git LFS oid) `3bb273a6ace99408b50cfc81afdbb7ef2de02da2eab0234e18db608ce692fe51`. Read from the public Hugging Face API: <https://huggingface.co/api/models/microsoft/wavlm-base-plus> (revision) and <https://huggingface.co/api/models/microsoft/wavlm-base-plus/tree/main> (file listing and LFS oid). No weights were downloaded. `frontend.verification_before_use.required` stays true: before any extraction, hash the downloaded file and refuse to run unless it equals the pinned digest. Feature cache keys carry both values.
 - **Layer merge is a technical choice, not owner approval.** See "Layer merge" below.
 - **Short clips:** AASIST-L needs at least 4 WavLM frames (F's finding), so clips under 1,360 valid samples must be excluded as `too_short_for_head`.
 - **No historical validation.** C classified R42 as RECONSTRUCTION REQUIRED (issue #30): the manifests, per-trial scores and deploy checkpoint were not found. This protocol supports a reconstruction on fresh approved data. Nothing here reproduces or confirms the docs/17–18 operating point (21.9308, clean FRR 9.45%, worst narrowband miss 21.62%).
 - **Nothing was trained or run on real data.** No model inference, checkpoint or data deserialization, GPU execution, WavLM download or paid compute. All tests use small synthetic fixtures.
-- Floors (50 spoof trials, 20 groups per cell, 500 clean genuine), budgets (50 ms p95, 512 MB), the decision gate and bootstrap settings are **proposed** values.
+- Floors (50 spoof trials, 20 groups per cell, 500 clean genuine), the decision gate (mean paired worst-narrowband improvement >= 5 pp, no seed's clean-FRR increase > 2 pp, every candidate worst miss < 50%, bootstrap lower bound > 0) and bootstrap settings follow master plan section 3. Budgets (50 ms p95, 512 MB, cost 0) are the coordinator's chosen values; reasons are in `budgets.budget_rationale`.
 
 ## Pinned contract
 
@@ -35,16 +37,20 @@ Issue [#32](https://github.com/BeastAyyG/VaniRakshak/issues/32) · Planning base
 | Miss | Spoof trials decided genuine / spoof trials per (head, seed, condition, attack). |
 | Worst narrowband miss | Max miss over eligible cells with condition in the narrowband set. |
 | Eligible roster | Frozen roster file lists every (trial, condition). Exclusions are declared before scoring with a reason from the protocol list. Cells below the floors are reported as ineligible and left out of the maximum. |
-| Uncertainty | Paired group bootstrap, 10,000 resamples, resampling unit `group_id`, seed 20260928, sparse-cell policy `exclude` (alternatives `skip_resample`, `error`). Proposed. |
-| Budgets | Head-only p95 latency and peak memory, proposed. Paid compute: `cost_limit_usd = 0`. |
+| Uncertainty | Paired group bootstrap, 10,000 resamples, resampling unit `group_id`, seed 20260928, sparse-cell policy `error`: a sparse cell blocks the conclusion. Locked. |
+| Budgets | Head-only p95 latency and peak memory, locked (audit warnings only). Paid compute: `cost_limit_usd = 0`. |
 
 ## Layer merge (technical decision)
 
 Both heads read the same 12 cached hidden states (0–11) through one learned softmax, zero-initialised so the first forward pass is exactly the uniform mean. This matches `AASISTLHead(merge_layers=12)` (`merge.weights`) and gives G's candidate the same input access as the control, so the comparison changes only the sequence head. Initialisation, optimiser, learning rate, weight decay, epoch budget and seeds are identical for both. This is an engineering choice made to keep the comparison paired. It is not owner approval, and the owner may still change it before sign-off. Heads export the protocol's `layer_merge` object in their payload; `load_head` rejects a different merge and a `merge.weights` that is not shape (12,).
 
-## Still open for owner sign-off
+## Acoustic calibration
 
-`approval.owner_signoff` (null), roster floors, exclusion list, latency/memory budgets, the decision gate, bootstrap settings and cost limit remain `proposed`. `require_locked=True` still refuses. The weights digest must still be verified against a real download before use.
+The deployed acoustic boundary is fitted only on a separate calibration split, with per-codec reliability checks on held-out data. `acoustic_calibration.deployed_boundary` stays `null` until that run exists. Paired-eval dev thresholds are for comparison only.
+
+## Still open
+
+Owner review of this protocol (`owner_review: pending`). Real thresholds and the acoustic boundary (null until real dev scores exist). The weights digest must still be verified against a real download before use.
 
 ## Schemas
 

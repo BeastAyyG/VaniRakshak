@@ -284,10 +284,11 @@ def audit_run(protocol: Protocol, roster_rows: Sequence[Mapping[str, Any]],
         lat = [r["latency_ms"] for r in lock.values() if r["head_id"] == h]
         mem = [r["peak_memory_mb"] for r in lock.values() if r["head_id"] == h]
         if lat and float(np.percentile(lat, 95)) > budgets["latency_ms_p95_per_window_head_only"]:
-            warnings.append(f"{h}: p95 latency over the proposed budget")
+            warnings.append(f"{h}: p95 latency over the budget")
         if mem and max(mem) > budgets["peak_memory_mb_head_only"]:
-            warnings.append(f"{h}: peak memory over the proposed budget")
-    warnings.append("protocol budgets, floors and decision gate are proposed and unapproved")
+            warnings.append(f"{h}: peak memory over the budget")
+    if protocol.raw["metrics"]["decision_gate"].get("status") != "locked":
+        warnings.append("protocol budgets, floors and decision gate are proposed and unapproved")
 
     failures = bad.list()
     if failures:
@@ -314,7 +315,9 @@ def audit_run(protocol: Protocol, roster_rows: Sequence[Mapping[str, Any]],
             imps.append(100 * (mb["worst_narrowband"]["rate"] - mc["worst_narrowband"]["rate"]))
             incs.append(100 * (mc["clean_frr"]["rate"] - mb["clean_frr"]["rate"]))
             cand_worst.append(100 * mc["worst_narrowband"]["rate"])
-        gate = {"status": "proposed_unapproved",
+        lb_ok = boot is not None and boot["improvement_pp"]["ci"][0] > 0
+        gate = {"status": "locked" if g.get("status") == "locked" else "proposed_unapproved",
+                "bootstrap_lower_bound_positive": lb_ok,
                 "mean_improvement_pp": float(np.mean(imps)),
                 "mean_improvement_ok": float(np.mean(imps)) >= g["mean_paired_worst_narrowband_improvement_pp_min"],
                 "clean_frr_increase_pp_per_seed": incs,
