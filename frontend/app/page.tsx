@@ -16,15 +16,35 @@ import AudioUploadZone from "./components/AudioUploadZone";
 import WaveformEvidenceTimeline from "./components/WaveformEvidenceTimeline";
 import ForensicVerdictCard, { ForensicReportData } from "./components/ForensicVerdictCard";
 import EnrolledSpeakersPanel from "./components/EnrolledSpeakersPanel";
+import {
+  applyMessage,
+  buildExport,
+  createSession,
+  eventForView,
+  legacyDiagnostics,
+  onDisconnect,
+  parseBatchSummary,
+  startConnection,
+  viewOfBatch,
+  viewOfSession,
+  type DiagnosticRow,
+  type SessionState,
+} from "./lib/verdict";
 
 const BACKEND_URL = process.env.NEXT_PUBLIC_BACKEND_URL || "http://localhost:8000";
 const BACKEND_WS = process.env.NEXT_PUBLIC_BACKEND_WS || "ws://localhost:8000/ws/stream";
 
-// Used only if /api/v1/health has not reported an enrolled anchor yet (or the
-// backend is unreachable). Prefer the health response so the client never
-// claims an identity the server has no vector for.
-const CLAIMED_IDENTITY_FALLBACK = "narendra_modi";
+function newCallId(): string {
+  return `mic-${Date.now()}`;
+}
 
+// How the current target was chosen. A blank selection is sent as "none": the
+// dashboard never invents a target (verdict-v2 forbids the anchor fallback).
+type TargetKind = "none" | "server_default_anchor" | "explicit";
+function targetFor(id: string, kind: TargetKind): { mode: TargetKind; user_id: string } {
+  if (!id) return { mode: "none", user_id: "" };
+  return { mode: kind === "server_default_anchor" ? "server_default_anchor" : "explicit", user_id: id };
+}
 // --- CHALLENGE interlock helpers (mirror vanirakshak/challenge/engine.py) --
 type LocalChallenge = {
   phrase: string;
@@ -113,6 +133,14 @@ export default function Home() {
   // handshake runs inside a closure that would otherwise capture the initial "".
   const [claimedIdentity, setClaimedIdentity] = useState<string>("");
   const claimedIdentityRef = useRef<string>("");
+  const targetKindRef = useRef<TargetKind>("none");
+
+  // Live-stream evidence. All verdict meaning comes from lib/verdict.ts.
+  const [session, setSession] = useState<SessionState>(() => createSession());
+  const sessionRef = useRef<SessionState>(session);
+  const callIdRef = useRef<string>("");
+  const [nowMs, setNowMs] = useState<number>(0);
+  const [liveSemantic, setLiveSemantic] = useState<ForensicReportData["semantic"]>(null);
 
   // Analysis state
   const [isAnalyzing, setIsAnalyzing] = useState(false);
@@ -154,7 +182,6 @@ export default function Home() {
   // render may read — a ref read during render is not reactive, so the
   // interlock could compute its tier from a stale source. Keep both in sync.
   const challengeSourceRef = useRef<"server" | "local">("local");
-  const [challengeSource, setChallengeSource] = useState<"server" | "local">("local");
   const [activeChallenge, setActiveChallenge] = useState<LocalChallenge | null>(null);
   const [challengeStatus, setChallengeStatus] = useState<"none" | "awaiting" | "passed" | "failed">("none");
   const [challengeResponseText, setChallengeResponseText] = useState<string>("");
@@ -164,9 +191,12 @@ export default function Home() {
     cm_mean?: number | null;
     asv_mean?: number | null;
   } | null>(null);
-  // Latest server tier from the live stream (ALLOW / CHALLENGE / BLOCK).
-  const [currentTier, setCurrentTier] = useState<string>("ALLOW");
 
+  // Clock for verdict expiry. Verdicts age on every tick, not only on arrival.
+  useEffect(() => {
+    const t = setInterval(() => setNowMs(Date.now()), 500);
+    return () => clearInterval(t);
+  }, []);
   const addEvent = useCallback((message: string, severity: EventLog["severity"] = "info", hash?: string) => {
     setEvents((current) => [
       {
@@ -192,8 +222,11 @@ export default function Home() {
             setDeviceInfo(data.hardware.device_name);
           }
           if (data.anchor?.user_id) {
-            claimedIdentityRef.current = data.anchor.user_id;
-            setClaimedIdentity(data.anchor.user_id);
+            if (targetKindRef.current !== "explicit") {
+              targetKindRef.current = "server_default_anchor";
+              claimedIdentityRef.current = data.anchor.user_id;
+              setClaimedIdentity(data.anchor.user_id);
+            }
           } else if (data.anchor?.error) {
             addEvent(`No enrolled anchor: ${data.anchor.error}`, "warning");
           }
@@ -248,7 +281,11 @@ export default function Home() {
       formData.append("file", file, fileName);
       // Target-conditioned analysis: score against the enrolled anchor speaker.
       // Without this the backend cannot run the ASV path at all.
-      formData.append("claimed_identity", claimedIdentityRef.current || CLAIMED_IDENTITY_FALLBACK);
+      // verdict-v2: explicit target mode, never a blank claim.
+      const target = targetFor(claimedIdentityRef.current, targetKindRef.current);
+      formData.append("verdict_schema", "2");
+      formData.append("target_mode", target.mode);
+      if (target.user_id) formData.append("target_user_id", target.user_id);
 
       const res = await fetch(`${BACKEND_URL}/api/v1/analyze/audio`, {
         method: "POST",
@@ -263,14 +300,8 @@ export default function Home() {
       const data: ForensicReportData = await res.json();
       setReport(data);
 
-      const severity: EventLog["severity"] =
-        data.overall_risk_score >= 70 ? "critical" : data.overall_risk_score >= 35 ? "warning" : "info";
-
-      addEvent(
-        `Verdict: ${data.verdict} • Risk: ${data.overall_risk_score}% • Windows: ${data.windows_count}`,
-        severity,
-        data.audio_sha256?.slice(0, 12)
-      );
+      const ev = eventForView(viewOfBatch(data, Date.now()));
+      addEvent(`File ${fileName}: ${ev.message}`, ev.severity, data.audio_sha256?.slice(0, 12));
     } catch (err: unknown) {
       const errMsg = err instanceof Error ? err.message : String(err);
       addEvent(`Evaluation error: ${errMsg}`, "critical");
@@ -316,36 +347,18 @@ export default function Home() {
     analyzeAudioFile(file, file.name);
   };
 
-  // Download cryptographic JSON audit certificate
-  const handleDownloadCertificate = () => {
-    if (!report) return;
-    const certificate = {
-      title: "VaniRakshak Cryptographic Forensic Audio Audit Certificate",
-      statute: "India Digital Personal Data Protection (DPDP) Act 2023 Section 8(7)",
-      zeroRetentionVerified: true,
-      timestamp: new Date().toISOString(),
-      report,
-    };
-    const blob = new Blob([JSON.stringify(certificate, null, 2)], {
-      type: "application/json",
-    });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = `VaniRakshak-Audit-${report.session_id.slice(0, 8)}.json`;
-    a.click();
-    URL.revokeObjectURL(url);
-    addEvent("Cryptographic audit receipt certificate exported", "info");
-  };
 
   // Real-time microphone streaming over WebSocket per docs/PROTOCOL.md
-  const startMicrophoneStream = async () => {
+  const startMicrophoneStream = async (isReconnect = false) => {
     if (socketRef.current?.readyState === WebSocket.OPEN) return;
     if (reconnectTimeoutRef.current) {
       clearTimeout(reconnectTimeoutRef.current);
       reconnectTimeoutRef.current = null;
     }
     manualCloseRef.current = false;
+    // One call keeps one session_id across reconnects so a server-side BLOCK
+    // latch is restored. A user-started stream is a new call.
+    if (!isReconnect || !callIdRef.current) callIdRef.current = newCallId();
 
     try {
       const ws = new WebSocket(BACKEND_WS);
@@ -358,14 +371,17 @@ export default function Home() {
           addEvent("Microphone forensic stream connected (16 kHz)", "info");
 
           // Protocol requirement: first frame MUST be a JSON text handshake
-          const sessionId = `mic-${Date.now()}`;
+          const sessionId = callIdRef.current;
           sessionIdRef.current = sessionId;
+          sessionRef.current = startConnection(isReconnect ? sessionRef.current : createSession(), sessionId);
+          setSession(sessionRef.current);
           ws.send(
             JSON.stringify({
               session_id: sessionId,
               sample_rate: STREAM_RATE,
+              protocol: { verdict_schema: 2 },
+              target: targetFor(claimedIdentityRef.current, targetKindRef.current),
               caller_id: "+91-STREAM-MIC",
-              claimed_identity: claimedIdentityRef.current || CLAIMED_IDENTITY_FALLBACK,
               transaction_value_inr: 0,
               origin_country: "IN",
               prior_fraud_score: 0,
@@ -464,113 +480,68 @@ export default function Home() {
       ws.onmessage = (msg) => {
         try {
           const telemetry = JSON.parse(msg.data);
-          // Handshake ack (docs/PROTOCOL.md §2): the server echoes the
-          // resolved session_id first — adopt it so REST challenge-grading
-          // targets the right session even if we omitted session_id.
+          if (telemetry === null || typeof telemetry !== "object") return;
+          const nowLocal = Date.now();
+          const prev = sessionRef.current;
+          const next = applyMessage(prev, telemetry, nowLocal);
+          sessionRef.current = next;
+          setSession(next);
+
           if (telemetry.type === "session_ack" && typeof telemetry.session_id === "string") {
             sessionIdRef.current = telemetry.session_id;
-            addEvent(`Stream session acknowledged (${telemetry.session_id})`, "info");
+            addEvent(
+              next.negotiatedSchema === 2
+                ? `Stream session acknowledged (${telemetry.session_id}), verdict schema 2`
+                : "Server did not negotiate verdict schema 2: acoustic and identity evidence are unavailable",
+              next.negotiatedSchema === 2 ? "info" : "warning"
+            );
+            if (next.latch.active) addEvent("BLOCK latch restored for this call", "critical");
             return;
           }
-          // Server-ended session (docs/PROTOCOL.md §2): the claimed identity's
-          // enrolment was erased mid-call; the server closes the socket next.
           if (telemetry.type === "session_closed") {
             addEvent(`Stream ended by server (${telemetry.reason ?? "unknown reason"})`, "warning");
             return;
           }
-          // Backend telemetry contract (docs/PROTOCOL.md)
-          if (telemetry.risk_score !== undefined || telemetry.tier !== undefined) {
-            const risk = Math.round(telemetry.risk_score ?? 0);
-            const tier: string = telemetry.tier || "ALLOW";
-            const pSpoof: number = telemetry.p_spoof ?? risk / 100;
-            const asv: number | null = telemetry.metrics?.asv_consistency ?? null;
-            const asvEvaluated: boolean = Boolean(telemetry.metrics?.asv_evaluated);
-            // G7: is the ASV behind this number a real voiceprint or the
-            // synthetic random-projection stub? Drives the "(SYNTHETIC)" label.
-            const asvSynthetic: boolean = Boolean(telemetry.metrics?.asv_synthetic);
-            const snr: number | null = telemetry.metrics?.snr_db ?? null;
-            const interlockActive: boolean = Boolean(
-              telemetry.interlock_active || tier === "BLOCK" || risk >= 70
-            );
-            // Track the latest server tier so the interlock can reflect it.
-            setCurrentTier(tier);
+          if (telemetry.type === "error" || telemetry.type === "event_rejected") {
+            addEvent(`Server rejected a message (${telemetry.code ?? telemetry.reason ?? "unknown"})`, "warning");
+            return;
+          }
+          if (telemetry.type === "evidence_reset_ack") {
+            addEvent("Evidence reset acknowledged: a fresh audio window is required", "info");
+            return;
+          }
 
-            if (telemetry.trigger_challenge && telemetry.challenge?.phrase) {
-              // Capture the live challenge into UI state so the operator can
-              // surface the phrase, transcribe the caller's answer, and grade it.
+          const isVerdictMsg =
+            telemetry.type === "verdict" || telemetry.tier !== undefined || telemetry.schema_version !== undefined;
+          if (isVerdictMsg) {
+            if (telemetry.semantic) setLiveSemantic(telemetry.semantic);
+            // Duplicate, late or wrong-session verdicts change nothing: do not log them as new.
+            if (next.verdict === prev.verdict && next.parseError === prev.parseError) return;
+            const ch = telemetry.challenge;
+            if (ch?.phrase && (telemetry.trigger_challenge === true || telemetry.policy?.challenge_open === true)) {
+              // Capture the live challenge so the operator can read the phrase
+              // and transcribe the caller's answer.
               if (!challengePendingRef.current) {
-                const ch: LocalChallenge = {
-                  phrase: telemetry.challenge.phrase,
-                  expected_digits:
-                    telemetry.challenge.expected_digits ??
-                    (telemetry.challenge.phrase.match(/\d/g) || []),
-                  expected_full: telemetry.challenge.expected_full ?? telemetry.challenge.phrase,
-                  instructions:
-                    telemetry.challenge.instructions ?? "Repeat ONLY the digits, in order, quickly.",
-                  issued_at_ms: telemetry.challenge.issued_at_ms ?? Date.now(),
-                  seed: telemetry.challenge.seed ?? 0,
+                const lc: LocalChallenge = {
+                  phrase: ch.phrase,
+                  expected_digits: ch.expected_digits ?? (ch.phrase.match(/\d/g) || []),
+                  expected_full: ch.expected_full ?? ch.phrase,
+                  instructions: ch.instructions ?? "Repeat ONLY the digits, in order, quickly.",
+                  issued_at_ms: ch.issued_at_ms ?? Date.now(),
+                  seed: ch.seed ?? 0,
                 };
-                activeChallengeRef.current = ch;
+                activeChallengeRef.current = lc;
                 challengeSourceRef.current = "server";
-                setChallengeSource("server");
                 challengeIssuedAtRef.current = Date.now();
-                setActiveChallenge(ch);
+                setActiveChallenge(lc);
                 setChallengeStatus("awaiting");
                 setChallengeResponseText("");
                 challengePendingRef.current = true;
               }
-              addEvent(
-                `Voice challenge required: "${telemetry.challenge.phrase}"`,
-                "warning",
-                telemetry.receipt_hash?.slice(0, 12)
-              );
+              addEvent(`Voice challenge required: "${ch.phrase}"`, "warning", telemetry.receipt_hash?.slice(0, 12));
             }
-
-            if (interlockActive) {
-              addEvent(
-                `Transaction INTERLOCK ACTIVE: Tier ${tier} (Risk ${risk}%, P(spoof)=${(pSpoof * 100).toFixed(1)}%)`,
-                "critical",
-                telemetry.receipt_hash?.slice(0, 12)
-              );
-            } else {
-              addEvent(
-                `Live stream window: Tier ${tier} • Risk: ${risk}% • ASV: ${
-                  asv !== null ? (asv * 100).toFixed(0) + "%" : "N/A"
-                }${snr ? ` • SNR: ${snr.toFixed(1)}dB` : ""}`,
-                risk >= 35 ? "warning" : "info",
-                telemetry.receipt_hash?.slice(0, 12)
-              );
-            }
-
-            // Real-time forensic telemetry updates
-            setReport((prev) => ({
-              session_id: prev?.session_id || `mic-${Date.now()}`,
-              audio_sha256: telemetry.receipt_hash || prev?.audio_sha256 || "live-stream-receipt",
-              duration_sec: (prev?.duration_sec || 0) + 1.0,
-              device_used: "Client AudioWorklet (16 kHz PCM)",
-              windows_count: (prev?.windows_count || 0) + 1,
-              overall_risk_score: risk,
-              verdict:
-                tier === "BLOCK"
-                  ? asv !== null && asv < 0.4
-                    ? "IMPOSTOR_SPEAKER"
-                    : "SYNTHETIC_VOICE_CLONE"
-                  : tier === "CHALLENGE"
-                  ? "SUSPICIOUS_SPLICED_AUDIO"
-                  : "AUTHENTIC_TARGET",
-              mean_acoustic_anomaly: pSpoof,
-              asv_evaluated: asvEvaluated,
-              asv_synthetic: asvSynthetic,
-              mean_speaker_sim: asv,
-              semantic: telemetry.semantic ?? prev?.semantic ?? null,
-              tier_override: telemetry.metrics?.tier_override ?? prev?.tier_override ?? null,
-              dpdp_compliance: {
-                receipt_sha256: telemetry.receipt_hash || "hash-chain-verified",
-                statutory_act: "India Digital Personal Data Protection (DPDP) Act 2023 Section 8(7)",
-                zero_retention_verified: true,
-                timestamp: new Date().toISOString(),
-              },
-            }));
+            const ev = eventForView(viewOfSession(next, nowLocal));
+            addEvent(ev.message, ev.severity, typeof telemetry.receipt_hash === "string" ? telemetry.receipt_hash.slice(0, 12) : undefined);
           }
         } catch (err) {
           console.error("Failed to parse telemetry:", err);
@@ -583,7 +554,9 @@ export default function Home() {
 
       ws.onclose = () => {
         setMicLive(false);
-
+        // Disconnect is never authorization: evidence is dropped, any latch stays.
+        sessionRef.current = onDisconnect(sessionRef.current);
+        setSession(sessionRef.current);
         // Clean up existing audio resources before reconnect
         processorRef.current?.disconnect();
         processorRef.current = null;
@@ -607,7 +580,7 @@ export default function Home() {
             "warning"
           );
           reconnectTimeoutRef.current = setTimeout(() => {
-            startMicrophoneStream();
+            startMicrophoneStream(true);
           }, backoff);
         } else {
           addEvent("Live stream connection lost. Maximum reconnect attempts reached.", "critical");
@@ -641,65 +614,44 @@ export default function Home() {
     activeChallengeRef.current = null;
     challengePendingRef.current = false;
     challengeSourceRef.current = "local";
-    setChallengeSource("local");
     setActiveChallenge(null);
     setChallengeStatus("none");
     setChallengeResponseText("");
-    setCurrentTier("ALLOW");
+    sessionRef.current = createSession();
+    setSession(sessionRef.current);
+    setLiveSemantic(null);
   };
 
-  // Effective interlock tier.
-  // 1. The CHALLENGE loop can override the live tier: Pass -> ALLOW, Fail -> BLOCK.
-  // 2. Otherwise we trust the server's tier from the live stream (micLive), or
-  //    derive a tier from the one-shot forensic report when no stream is active.
-  const reportTier: string = report
-    ? report.overall_risk_score >= 70 ||
-      report.verdict === "SYNTHETIC_VOICE_CLONE" ||
-      report.verdict === "IMPOSTOR_SPEAKER"
-      ? "BLOCK"
-      : report.overall_risk_score >= 35 || report.verdict === "SUSPICIOUS_SPLICED_AUDIO"
-      ? "CHALLENGE"
-      : "ALLOW"
-    : "ALLOW";
+  // One view drives every panel below. The server owns the action: nothing
+  // here recomputes a tier from a score, and a local challenge drill never
+  // unlocks the gateway.
+  const liveView = viewOfSession(session, nowMs);
+  const showLive =
+    micLive || session.verdict !== null || session.latch.active || session.parseError !== null || session.closed;
+  const activeView = showLive ? liveView : viewOfBatch(report, nowMs);
+  const hasEvidence = showLive || report !== null;
+  const sourceLabel = showLive ? "Live stream" : "File analysis";
+  const isBlock = activeView.action === "BLOCK";
+  const isChallenge = activeView.action === "CHALLENGE";
+  const cardDiagnostics: DiagnosticRow[] = showLive
+    ? session.verdict?.legacy && session.verdict.legacy.riskScore !== null
+      ? [{ label: "Legacy fused risk (diagnostic, not acoustic)", value: `${session.verdict.legacy.riskScore.toFixed(1)} / 100` }]
+      : []
+    : legacyDiagnostics(report);
 
-  const liveTier = micLive ? currentTier : reportTier;
-  // The backend owns the interlock decision (AGENTS.md §2). Once a live
-  // stream is running and the active challenge was issued by the server,
-  // the next WS verdict already reflects whatever the backend's grading
-  // decided — so challengeStatus must never override tier here, or a
-  // caller the server has since re-BLOCKed would show as unlocked. Local
-  // overrides are only for the demo carve-out docs/PROTOCOL.md §5
-  // describes: a manual drill (no server challenge exists to track) or the
-  // backend being unreachable (no live verdict to trust either way).
-  // Reads `challengeSource` (state), NOT challengeSourceRef.current. A ref
-  // read during render is not reactive, so the previous version could
-  // evaluate against a stale source — and this predicate is what decides
-  // whether the client may unlock a transaction the server has blocked.
-  //
-  // Permissive (||), deliberately. Each condition marks a case where there
-  // is no server verdict to defer to:
-  //   challengeSource === "local"  — a manual drill; the backend has no
-  //     challenge of its own to grade, so it will never speak to this one.
-  //   !backendOnline               — nothing to defer to at all.
-  //   !micLive                     — no live stream, so `liveTier` came
-  //     from a one-shot report rather than a streamed verdict.
-  //
-  // The case that governs the choice: a SERVER-issued challenge, backend
-  // online, mic live, graded pass — then the next window streams BLOCK.
-  // All three conditions are false there, so the override does not engage
-  // and liveTier (BLOCK) stands. That is the AGENTS.md §2 invariant, and
-  // it holds without needing &&. Requiring all three instead would disable
-  // the drill carve-out docs/PROTOCOL.md §5 documents, buying no safety
-  // the || form doesn't already give.
-  const useLocalChallengeOverride =
-    challengeSource === "local" || !backendOnline || !micLive;
-  const effectiveTier: string =
-    useLocalChallengeOverride && challengeStatus === "passed"
-      ? "ALLOW"
-      : useLocalChallengeOverride && challengeStatus === "failed"
-      ? "BLOCK"
-      : liveTier;
-
+  // Evidence export. Makes no retention, payment or authenticity claim.
+  const handleDownloadCertificate = () => {
+    if (!hasEvidence) return;
+    const exportBody = buildExport(activeView, showLive ? null : report, new Date().toISOString());
+    const blob = new Blob([JSON.stringify(exportBody, null, 2)], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `VaniRakshak-Evidence-${(showLive ? session.sessionId : report?.session_id)?.slice(0, 12) ?? "export"}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+    addEvent("Evidence export downloaded", "info");
+  };
   // Grade a challenge response. Only a server-issued phrase can be graded by
   // the backend (POST /api/v1/sessions/{sid}/challenge) — it grades against its
   // OWN active challenge, so posting a locally generated drill phrase there
@@ -758,14 +710,14 @@ export default function Home() {
     if (passed) {
       setChallengeStatus("passed");
       addEvent(
-        `Challenge PASSED — digits correct, latency ${latencyMs} ms. Caller re-authenticated → ALLOW.`,
+        `Challenge digits and latency passed (${latencyMs} ms). The gateway is unchanged: only a fresh server verdict can change it.`,
         "info"
       );
     } else {
       setChallengeStatus("failed");
       addEvent(
-        `Challenge FAILED (${reason}) — escalating to BLOCK. Transaction interlocked.`,
-        "critical"
+        `Challenge failed (${reason}). The server decides the resulting action; a local drill changes nothing.`,
+        "warning"
       );
     }
   };
@@ -776,7 +728,6 @@ export default function Home() {
     const ch = issueLocalChallenge();
     activeChallengeRef.current = ch;
     challengeSourceRef.current = "local";
-    setChallengeSource("local");
     challengeIssuedAtRef.current = Date.now();
     setActiveChallenge(ch);
     setChallengeStatus("awaiting");
@@ -848,10 +799,10 @@ export default function Home() {
 
             <button
               onClick={handleDownloadCertificate}
-              disabled={!report}
+              disabled={!hasEvidence}
               className="text-[#888888] hover:text-white transition-colors cursor-pointer disabled:opacity-40"
             >
-              Certificate
+              Export
             </button>
 
             {/* Backend Engine Status Pill */}
@@ -885,7 +836,7 @@ export default function Home() {
                 Recorded audio forensic console.
               </h2>
               <p className="mt-1 text-xs sm:text-sm text-[#888888]">
-                Target-conditioned deepfake risk localization, ECAPA-TDNN speaker verification, and vocoder Wiener entropy.
+                Acoustic evidence, speaker similarity to a selected target, and the server action are reported separately. All thresholds are provisional and uncalibrated.
               </p>
             </div>
 
@@ -914,7 +865,7 @@ export default function Home() {
 
               <button
                 type="button"
-                onClick={micLive ? stopMicrophoneStream : startMicrophoneStream}
+                onClick={micLive ? stopMicrophoneStream : () => startMicrophoneStream()}
                 className={`flex items-center gap-1.5 rounded-full px-3.5 py-1 text-xs font-medium transition cursor-pointer ${
                   micLive
                     ? "bg-rose-500 text-white"
@@ -946,6 +897,7 @@ export default function Home() {
               disabled={micLive}
               onSelectIdentity={(id) => {
                 claimedIdentityRef.current = id;
+                targetKindRef.current = "explicit";
                 setClaimedIdentity(id);
                 addEvent(`Claimed identity set to "${id.replace(/_/g, " ")}"`, "info");
               }}
@@ -972,10 +924,14 @@ export default function Home() {
           </div>
 
           {/* Step 3: Executive Threat Verdict Card */}
-          {report && (
+          {hasEvidence && (
             <div>
               <ForensicVerdictCard
-                report={report}
+                view={activeView}
+                sourceLabel={sourceLabel}
+                diagnostics={cardDiagnostics}
+                targetSpeaker={showLive ? null : report?.target_speaker}
+                semantic={showLive ? liveSemantic : report?.semantic}
                 onDownloadReport={handleDownloadCertificate}
               />
             </div>
@@ -990,20 +946,19 @@ export default function Home() {
                 durationSec={report.duration_sec}
                 windows={report.windows}
                 detectedBoundaryTimestamps={report.detected_boundary_timestamps || []}
-                verdict={report.verdict}
-                overallRiskScore={report.overall_risk_score}
+                summary={parseBatchSummary(report.verdict_v2_summary)}
               />
             </div>
           )}
 
           {/* Step 5: Interlock Gateway & DPDP Compliance */}
           <section className="grid gap-6 lg:grid-cols-2">
-            {/* Autonomous Pre-Transaction Interlock */}
+{/* Gateway interlock: follows the server action, never a local score. */}
             <div
               className={`rounded-xl border p-6 transition-colors ${
-                effectiveTier === "BLOCK"
+                isBlock
                   ? "border-rose-500/40 bg-[#160d0e]"
-                  : effectiveTier === "CHALLENGE"
+                  : isChallenge
                   ? "border-amber-500/40 bg-[#1a1408]"
                   : "border-white/[0.08] bg-[#0c0c0c]"
               }`}
@@ -1011,70 +966,72 @@ export default function Home() {
               <div className="mb-4 flex items-center justify-between">
                 <div className="flex items-center gap-2">
                   <div className={`p-1.5 rounded-md ${
-                    effectiveTier === "BLOCK"
+                    isBlock
                       ? "bg-rose-500/20 text-rose-400"
-                      : effectiveTier === "CHALLENGE"
+                      : isChallenge
                       ? "bg-amber-500/20 text-amber-400"
-                      : "bg-emerald-500/20 text-emerald-400"
+                      : activeView.canAuthorizeTransaction
+                      ? "bg-emerald-500/20 text-emerald-400"
+                      : "bg-white/[0.08] text-[#d4d4d4]"
                   }`}>
-                    {effectiveTier === "BLOCK" || effectiveTier === "CHALLENGE" ? <Lock className="h-4 w-4" /> : <Unlock className="h-4 w-4" />}
+                    {activeView.canAuthorizeTransaction ? <Unlock className="h-4 w-4" /> : <Lock className="h-4 w-4" />}
                   </div>
                   <div>
                     <h3 className="font-semibold text-sm tracking-[-0.3px] text-white">
-                      Autonomous gateway interlock.
+                      Gateway interlock.
                     </h3>
-                    <p className="text-xs text-[#888888]">Triggered when risk ≥ 70% or challenge fails</p>
+                    <p className="text-xs text-[#888888]">Follows the server policy action. Nothing is recomputed here.</p>
                   </div>
                 </div>
 
                 <span
                   className={`rounded-full px-2.5 py-0.5 font-mono text-[10px] uppercase font-medium tracking-wider border ${
-                    effectiveTier === "BLOCK"
+                    isBlock
                       ? "border-rose-500/30 bg-rose-500/10 text-rose-400"
-                      : effectiveTier === "CHALLENGE"
+                      : isChallenge
                       ? "border-amber-500/30 bg-amber-500/10 text-amber-400"
-                      : "border-emerald-500/30 bg-emerald-500/10 text-emerald-400"
+                      : activeView.canAuthorizeTransaction
+                      ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-400"
+                      : "border-white/[0.12] bg-[#171717] text-[#d4d4d4]"
                   }`}
                 >
-                  {effectiveTier === "BLOCK" ? "CIRCUIT LOCKED" : effectiveTier === "CHALLENGE" ? "CHALLENGE PENDING" : "ARMED / READY"}
+                  {isBlock ? "LOCKED" : isChallenge ? "CHALLENGE REQUIRED" : activeView.canAuthorizeTransaction ? "AUTHORIZED (PROVISIONAL)" : "NOT AUTHORIZED"}
                 </span>
               </div>
 
               <div className="rounded-lg border border-white/[0.06] bg-[#080808] p-4">
                 <div className="mb-3 flex justify-between text-xs font-mono">
-                  <span className="text-[#888888]">Protected transaction:</span>
-                  <span className="text-white font-medium">NEFT / UPI Wire ₹50,000</span>
+                  <span className="text-[#888888]">Protected action:</span>
+                  <span className="text-white font-medium">Demo only. No payment is made.</span>
                 </div>
 
                 <button
                   type="button"
-                  disabled={effectiveTier !== "ALLOW"}
+                  disabled={!activeView.canAuthorizeTransaction}
                   className={`w-full rounded-full py-2.5 px-4 font-medium text-xs tracking-wide transition ${
-                    effectiveTier === "BLOCK"
+                    isBlock
                       ? "cursor-not-allowed bg-rose-500/20 border border-rose-500/40 text-rose-300"
-                      : effectiveTier === "CHALLENGE"
+                      : isChallenge
                       ? "cursor-not-allowed bg-amber-500/20 border border-amber-500/40 text-amber-300"
-                      : "bg-white text-black hover:bg-neutral-200 cursor-pointer active:scale-95"
+                      : activeView.canAuthorizeTransaction
+                      ? "bg-white text-black hover:bg-neutral-200 cursor-pointer active:scale-95"
+                      : "cursor-not-allowed bg-white/[0.06] border border-white/[0.12] text-[#a1a1a1]"
                   }`}
                 >
-                  {effectiveTier === "BLOCK"
-                    ? "Transaction locked · Voice spoof suspicion"
-                    : effectiveTier === "CHALLENGE"
-                    ? "Awaiting challenge response…"
-                    : "Authorize transaction (Voice authenticated)"}
+                  {isBlock
+                    ? "Locked by server policy"
+                    : isChallenge
+                    ? "Awaiting challenge response"
+                    : activeView.canAuthorizeTransaction
+                    ? "Proceed (fresh live verdict, provisional)"
+                    : "Not authorized"}
                 </button>
 
-                <p className="mt-2.5 text-center text-[11px] text-[#666666]">
-                  {effectiveTier === "BLOCK"
-                    ? "Deepfake or biometric impostor anomaly halted payment execution."
-                    : effectiveTier === "CHALLENGE"
-                    ? "Caller must repeat the challenge digits before the gateway can proceed."
-                    : "Biological acoustic signature verified within certified target baseline."}
-                </p>
+                <p className="mt-2.5 text-center text-[11px] text-[#666666]">{activeView.detail}</p>
               </div>
             </div>
 
-            {/* DPDP Act 2023 Statutory Compliance Log */}
+{/* Receipts and audit chain: only what the server reports. */}
             <div className="rounded-xl border border-white/[0.08] bg-[#0c0c0c] p-6 shadow-sm">
               <div className="mb-4 flex items-center justify-between">
                 <div className="flex items-center gap-2">
@@ -1083,44 +1040,35 @@ export default function Home() {
                   </div>
                   <div>
                     <h3 className="font-semibold text-sm tracking-[-0.3px] text-white">
-                      Statutory audit trail.
+                      Receipts and audit chain.
                     </h3>
-                    <p className="text-xs text-[#888888]">India DPDP Act 2023 §8(7) compliance</p>
+                    <p className="text-xs text-[#888888]">Values the server reported for this evidence</p>
                   </div>
                 </div>
-
-                <span className="rounded-full px-2.5 py-0.5 font-mono text-[10px] border border-white/[0.08] bg-[#171717] text-[#a1a1a1]">
-                  ZERO RETENTION
-                </span>
               </div>
 
               <div className="rounded-lg border border-white/[0.06] bg-[#080808] p-3.5 space-y-2 text-xs font-mono">
                 <div className="flex justify-between border-b border-white/[0.04] pb-1.5">
                   <span className="text-[#888888]">AUDIO SHA-256:</span>
                   <span className="text-white truncate max-w-[220px]">
-                    {report?.audio_sha256 || "None loaded"}
+                    {showLive ? "n/a (live stream)" : report?.audio_sha256 || "None loaded"}
                   </span>
                 </div>
                 <div className="flex justify-between border-b border-white/[0.04] pb-1.5">
                   <span className="text-[#888888]">RECEIPT HASH:</span>
                   <span className="text-white truncate max-w-[220px]">
-                    {report?.dpdp_compliance?.receipt_sha256 || "None loaded"}
+                    {activeView.receiptHash || "None"}
                   </span>
-                </div>
-                <div className="flex justify-between border-b border-white/[0.04] pb-1.5">
-                  <span className="text-[#888888]">PROCESSING:</span>
-                  <span className="text-emerald-400">Strictly volatile RAM</span>
                 </div>
                 <div className="flex justify-between border-b border-white/[0.04] pb-1.5">
                   <span className="text-[#888888]">HASH CHAIN:</span>
-                  <span className={chainValid === null ? "text-[#a1a1a1]" : chainValid ? "text-emerald-400" : "text-rose-400"}>
-                    {chainValid === null ? "unverified (engine offline)" : chainValid ? "verified · append-only" : "BROKEN"}
+                  <span className={chainValid === null ? "text-[#a1a1a1]" : chainValid ? "text-[#d4d4d4]" : "text-rose-400"}>
+                    {chainValid === null ? "unverified (engine offline)" : chainValid ? "server reports valid" : "BROKEN"}
                   </span>
                 </div>
-                <div className="flex justify-between pt-0.5">
-                  <span className="text-[#888888]">STATUTE:</span>
-                  <span className="text-[#a1a1a1]">DPDP Act 2023 §8(7)</span>
-                </div>
+                <p className="pt-0.5 text-[10.5px] leading-relaxed text-[#666666]">
+                  The server does not report data retention or payment status, so none is claimed here.
+                </p>
               </div>
             </div>
           </section>
@@ -1175,10 +1123,10 @@ export default function Home() {
 
                 {challengeStatus === "passed" && (
                   <div className="space-y-1">
-                    <p className="text-sm text-emerald-400">✓ Digits correct and latency human-like. Caller re-authenticated — transaction may proceed.</p>
+                    <p className="text-sm text-emerald-400">Digits correct and latency within range. This does not unlock the gateway; only a fresh server verdict can.</p>
                     {challengeAcoustic && (
                       <p className="font-mono text-xs text-emerald-500/80">
-                        Acoustic verdict: {challengeAcoustic.verdict} ({challengeAcoustic.windows ?? 0} windows analyzed
+                        Challenge audio: {challengeAcoustic.windows ?? 0} windows analysed
                         {challengeAcoustic.cm_mean !== null && challengeAcoustic.cm_mean !== undefined ? `, CM LLR: ${challengeAcoustic.cm_mean.toFixed(2)}` : ""})
                       </p>
                     )}
@@ -1186,10 +1134,10 @@ export default function Home() {
                 )}
                 {challengeStatus === "failed" && (
                   <div className="space-y-1">
-                    <p className="text-sm text-rose-400">✗ Challenge failed. A pre-recording cannot answer a live phrase; response escalated to BLOCK.</p>
+                    <p className="text-sm text-rose-400">Challenge failed. The server decides the resulting action.</p>
                     {challengeAcoustic && (
                       <p className="font-mono text-xs text-rose-400/80">
-                        Acoustic verdict: {challengeAcoustic.verdict} ({challengeAcoustic.windows ?? 0} windows analyzed
+                        Challenge audio: {challengeAcoustic.windows ?? 0} windows analysed
                         {challengeAcoustic.cm_mean !== null && challengeAcoustic.cm_mean !== undefined ? `, CM LLR: ${challengeAcoustic.cm_mean.toFixed(2)}` : ""})
                       </p>
                     )}

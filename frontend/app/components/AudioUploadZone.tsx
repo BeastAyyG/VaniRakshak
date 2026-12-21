@@ -137,8 +137,6 @@ export default function AudioUploadZone({
               <span className="rounded border border-white/[0.06] bg-[#121212] px-2 py-0.5">16 kHz PCM</span>
               <span className="rounded border border-white/[0.06] bg-[#121212] px-2 py-0.5">4.04s windows</span>
               <span className="rounded border border-white/[0.06] bg-[#121212] px-2 py-0.5">1.0s hop</span>
-              <span className="rounded border border-white/[0.06] bg-[#121212] px-2 py-0.5">Biometric Identity</span>
-              <span className="rounded border border-white/[0.06] bg-[#121212] px-2 py-0.5">Zero-Retention</span>
             </div>
           </div>
         )}
