@@ -41,6 +41,9 @@ class AuditEvent:
     features: Dict[str, float]
     receipt_hash: str = ""
     prev_hash: str = ""
+    # verdict-v2 digest (issue #28); None for legacy events. Part of the hashed
+    # payload only when present, so pre-v2 chains keep verifying.
+    verdict: Optional[Dict[str, Any]] = None
 
     def to_public_dict(self) -> Dict[str, Any]:
         d = asdict(self)
@@ -77,6 +80,7 @@ class AuditLog:
             features={k: float(v) for k, v in dict(d.get("features", {})).items()},
             receipt_hash=str(d.get("receipt_hash", "")),
             prev_hash=str(d.get("prev_hash", "")),
+            verdict=(dict(d["verdict"]) if isinstance(d.get("verdict"), dict) else None),
         )
 
     def _save_event(self, ev: AuditEvent) -> None:
@@ -134,6 +138,7 @@ class AuditLog:
         risk_score: float,
         tier: str,
         features: Dict[str, float],
+        verdict: Optional[Dict[str, Any]] = None,
     ) -> AuditEvent:
         prev = self._last_hash
         payload = {
@@ -146,6 +151,8 @@ class AuditLog:
             "features": {k: round(float(v), 6) for k, v in features.items()},
             "prev": prev,
         }
+        if verdict is not None:
+            payload["verdict"] = verdict
         canonical = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
         receipt = hashlib.sha256(canonical).hexdigest()
         ev = AuditEvent(
@@ -158,6 +165,7 @@ class AuditLog:
             features=payload["features"],
             receipt_hash=receipt,
             prev_hash=prev,
+            verdict=verdict,
         )
         self._events.append(ev)
         self._save_event(ev)
@@ -180,6 +188,8 @@ class AuditLog:
                 "features": {k: round(float(v), 6) for k, v in ev.features.items()},
                 "prev": prev,
             }
+            if ev.verdict is not None:
+                payload["verdict"] = ev.verdict
             canonical = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
             expected = hashlib.sha256(canonical).hexdigest()
             if expected != ev.receipt_hash or ev.prev_hash != prev:

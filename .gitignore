@@ -143,3 +143,8 @@ handoff/
 .stignore
 *.sync-conflict-*
 
+
+# Runtime BLOCK-latch store (VR_LATCH_STORE_PATH default) - durable local state, not source
+latch_store.sqlite*
+*.sqlite.corrupt-*
+audit_log.jsonl.*

@@ -1,0 +1,249 @@
+{
+  "fixture_id": "A09",
+  "contract_revision": "verdict-v2.r1",
+  "title": "Identity-only changes create no acoustic boundary or clone report; no fabricated receipt status",
+  "rule": "acoustic.label is always null (no approved boundary). The envelope carries no clone, splice, vocoder, retention or payment claims.",
+  "steps": [
+    {
+      "kind": "evidence",
+      "name": "identity_matched",
+      "input": {
+        "cm_llr": -2.0,
+        "quality": {
+          "duration_s": 4.04,
+          "rms_dbfs": -22.0,
+          "speech_ratio": 0.8,
+          "snr_db": 20.0
+        },
+        "detector_kind": "trained",
+        "detector_name": "CMModelAASIST",
+        "target": {
+          "selection": "explicit",
+          "user_id": "t"
+        },
+        "similarity": 0.9,
+        "enrolled": true,
+        "synthetic_backend": false,
+        "legacy_tier": "ALLOW",
+        "risk_score": 20.0,
+        "override": null,
+        "latched": false,
+        "latch_reason": null,
+        "latch_since_seq": null,
+        "acoustic_challenge_at": null
+      },
+      "expect": {
+        "acoustic": {
+          "status": "available",
+          "score": 0.8808,
+          "cm_llr": -2.0,
+          "calibrated": false,
+          "label": null,
+          "reason": null,
+          "score_kind": "cm_logistic_uncalibrated"
+        },
+        "identity": {
+          "status": "matched"
+        }
+      }
+    },
+    {
+      "kind": "evidence",
+      "name": "identity_mismatched",
+      "input": {
+        "cm_llr": -2.0,
+        "quality": {
+          "duration_s": 4.04,
+          "rms_dbfs": -22.0,
+          "speech_ratio": 0.8,
+          "snr_db": 20.0
+        },
+        "detector_kind": "trained",
+        "detector_name": "CMModelAASIST",
+        "target": {
+          "selection": "explicit",
+          "user_id": "t"
+        },
+        "similarity": 0.01,
+        "enrolled": true,
+        "synthetic_backend": false,
+        "legacy_tier": "ALLOW",
+        "risk_score": 20.0,
+        "override": null,
+        "latched": false,
+        "latch_reason": null,
+        "latch_since_seq": null,
+        "acoustic_challenge_at": null
+      },
+      "expect": {
+        "acoustic": {
+          "status": "available",
+          "score": 0.8808,
+          "cm_llr": -2.0,
+          "calibrated": false,
+          "label": null,
+          "reason": null,
+          "score_kind": "cm_logistic_uncalibrated"
+        },
+        "identity": {
+          "status": "mismatched"
+        }
+      }
+    },
+    {
+      "kind": "evidence",
+      "name": "identity_unenrolled",
+      "input": {
+        "cm_llr": -2.0,
+        "quality": {
+          "duration_s": 4.04,
+          "rms_dbfs": -22.0,
+          "speech_ratio": 0.8,
+          "snr_db": 20.0
+        },
+        "detector_kind": "trained",
+        "detector_name": "CMModelAASIST",
+        "target": {
+          "selection": "explicit",
+          "user_id": "t"
+        },
+        "similarity": 0.5,
+        "enrolled": false,
+        "synthetic_backend": false,
+        "legacy_tier": "ALLOW",
+        "risk_score": 20.0,
+        "override": null,
+        "latched": false,
+        "latch_reason": null,
+        "latch_since_seq": null,
+        "acoustic_challenge_at": null
+      },
+      "expect": {
+        "acoustic": {
+          "status": "available",
+          "score": 0.8808,
+          "cm_llr": -2.0,
+          "calibrated": false,
+          "label": null,
+          "reason": null,
+          "score_kind": "cm_logistic_uncalibrated"
+        },
+        "identity": {
+          "status": "unenrolled"
+        }
+      }
+    },
+    {
+      "kind": "evidence",
+      "name": "identity_simulated",
+      "input": {
+        "cm_llr": -2.0,
+        "quality": {
+          "duration_s": 4.04,
+          "rms_dbfs": -22.0,
+          "speech_ratio": 0.8,
+          "snr_db": 20.0
+        },
+        "detector_kind": "trained",
+        "detector_name": "CMModelAASIST",
+        "target": {
+          "selection": "explicit",
+          "user_id": "t"
+        },
+        "similarity": 0.9,
+        "enrolled": true,
+        "synthetic_backend": true,
+        "legacy_tier": "ALLOW",
+        "risk_score": 20.0,
+        "override": null,
+        "latched": false,
+        "latch_reason": null,
+        "latch_since_seq": null,
+        "acoustic_challenge_at": null
+      },
+      "expect": {
+        "acoustic": {
+          "status": "available",
+          "score": 0.8808,
+          "cm_llr": -2.0,
+          "calibrated": false,
+          "label": null,
+          "reason": null,
+          "score_kind": "cm_logistic_uncalibrated"
+        },
+        "identity": {
+          "status": "simulated"
+        }
+      }
+    },
+    {
+      "kind": "evidence",
+      "name": "identity_no_target",
+      "input": {
+        "cm_llr": -2.0,
+        "quality": {
+          "duration_s": 4.04,
+          "rms_dbfs": -22.0,
+          "speech_ratio": 0.8,
+          "snr_db": 20.0
+        },
+        "detector_kind": "trained",
+        "detector_name": "CMModelAASIST",
+        "target": {
+          "selection": "none",
+          "user_id": ""
+        },
+        "similarity": 0.5,
+        "enrolled": false,
+        "synthetic_backend": false,
+        "legacy_tier": "ALLOW",
+        "risk_score": 20.0,
+        "override": null,
+        "latched": false,
+        "latch_reason": null,
+        "latch_since_seq": null,
+        "acoustic_challenge_at": null
+      },
+      "expect": {
+        "acoustic": {
+          "status": "available",
+          "score": 0.8808,
+          "cm_llr": -2.0,
+          "calibrated": false,
+          "label": null,
+          "reason": null,
+          "score_kind": "cm_logistic_uncalibrated"
+        },
+        "identity": {
+          "status": "no_target"
+        }
+      }
+    }
+  ],
+  "invariants": [
+    {
+      "type": "equal_across",
+      "path": "acoustic",
+      "steps": [
+        "identity_matched",
+        "identity_mismatched",
+        "identity_unenrolled",
+        "identity_simulated",
+        "identity_no_target"
+      ]
+    },
+    {
+      "type": "forbidden_keys",
+      "keys": [
+        "clone",
+        "splice",
+        "spliced",
+        "vocoder",
+        "retention",
+        "payment",
+        "zero_retention_verified",
+        "receipt_sha256"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,114 @@
+{
+  "fixture_id": "A01",
+  "contract_revision": "verdict-v2.r1",
+  "title": "Same acoustic input, different identity",
+  "rule": "Acoustic score/label stay constant when only speaker identity changes.",
+  "steps": [
+    {
+      "kind": "evidence",
+      "name": "identity_matched",
+      "input": {
+        "cm_llr": -2.0,
+        "quality": {
+          "duration_s": 4.04,
+          "rms_dbfs": -22.0,
+          "speech_ratio": 0.8,
+          "snr_db": 20.0
+        },
+        "detector_kind": "trained",
+        "detector_name": "CMModelAASIST",
+        "target": {
+          "selection": "explicit",
+          "user_id": "target-a"
+        },
+        "similarity": 0.8,
+        "enrolled": true,
+        "synthetic_backend": false,
+        "legacy_tier": "ALLOW",
+        "risk_score": 20.0,
+        "override": null,
+        "latched": false,
+        "latch_reason": null,
+        "latch_since_seq": null,
+        "acoustic_challenge_at": null
+      },
+      "expect": {
+        "acoustic": {
+          "status": "available",
+          "score": 0.8808,
+          "cm_llr": -2.0,
+          "calibrated": false,
+          "label": null,
+          "reason": null,
+          "score_kind": "cm_logistic_uncalibrated"
+        },
+        "identity": {
+          "status": "matched",
+          "similarity": 0.8
+        }
+      }
+    },
+    {
+      "kind": "evidence",
+      "name": "identity_mismatched",
+      "input": {
+        "cm_llr": -2.0,
+        "quality": {
+          "duration_s": 4.04,
+          "rms_dbfs": -22.0,
+          "speech_ratio": 0.8,
+          "snr_db": 20.0
+        },
+        "detector_kind": "trained",
+        "detector_name": "CMModelAASIST",
+        "target": {
+          "selection": "explicit",
+          "user_id": "target-a"
+        },
+        "similarity": 0.05,
+        "enrolled": true,
+        "synthetic_backend": false,
+        "legacy_tier": "CHALLENGE",
+        "risk_score": 55.0,
+        "override": null,
+        "latched": false,
+        "latch_reason": null,
+        "latch_since_seq": null,
+        "acoustic_challenge_at": null
+      },
+      "expect": {
+        "acoustic": {
+          "status": "available",
+          "score": 0.8808,
+          "cm_llr": -2.0,
+          "calibrated": false,
+          "label": null,
+          "reason": null,
+          "score_kind": "cm_logistic_uncalibrated"
+        },
+        "identity": {
+          "status": "mismatched",
+          "similarity": 0.05
+        }
+      }
+    }
+  ],
+  "invariants": [
+    {
+      "type": "equal_across",
+      "path": "acoustic",
+      "steps": [
+        "identity_matched",
+        "identity_mismatched"
+      ]
+    },
+    {
+      "type": "differs_across",
+      "path": "identity.status",
+      "steps": [
+        "identity_matched",
+        "identity_mismatched"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,238 @@
+{
+  "fixture_id": "A08",
+  "contract_revision": "verdict-v2.r1",
+  "title": "Boundaries: below, at and above; oscillating windows",
+  "rule": "Ties resolve to the more severe outcome. No acoustic boundary is approved: clients must not derive a label from the acoustic score. Identity boundaries and the legacy fused tier boundaries are provisional.",
+  "steps": [
+    {
+      "kind": "evidence",
+      "name": "identity_below_mismatch",
+      "input": {
+        "cm_llr": -2.0,
+        "quality": {
+          "duration_s": 4.04,
+          "rms_dbfs": -22.0,
+          "speech_ratio": 0.8,
+          "snr_db": 20.0
+        },
+        "detector_kind": "trained",
+        "detector_name": "CMModelAASIST",
+        "target": {
+          "selection": "explicit",
+          "user_id": "target-a"
+        },
+        "similarity": 0.0999,
+        "enrolled": true,
+        "synthetic_backend": false,
+        "legacy_tier": "ALLOW",
+        "risk_score": 20.0,
+        "override": null,
+        "latched": false,
+        "latch_reason": null,
+        "latch_since_seq": null,
+        "acoustic_challenge_at": null
+      },
+      "expect": {
+        "identity": {
+          "status": "mismatched"
+        }
+      }
+    },
+    {
+      "kind": "evidence",
+      "name": "identity_at_mismatch_tie",
+      "input": {
+        "cm_llr": -2.0,
+        "quality": {
+          "duration_s": 4.04,
+          "rms_dbfs": -22.0,
+          "speech_ratio": 0.8,
+          "snr_db": 20.0
+        },
+        "detector_kind": "trained",
+        "detector_name": "CMModelAASIST",
+        "target": {
+          "selection": "explicit",
+          "user_id": "target-a"
+        },
+        "similarity": 0.1,
+        "enrolled": true,
+        "synthetic_backend": false,
+        "legacy_tier": "ALLOW",
+        "risk_score": 20.0,
+        "override": null,
+        "latched": false,
+        "latch_reason": null,
+        "latch_since_seq": null,
+        "acoustic_challenge_at": null
+      },
+      "expect": {
+        "identity": {
+          "status": "inconclusive",
+          "similarity": 0.1
+        }
+      }
+    },
+    {
+      "kind": "evidence",
+      "name": "identity_between",
+      "input": {
+        "cm_llr": -2.0,
+        "quality": {
+          "duration_s": 4.04,
+          "rms_dbfs": -22.0,
+          "speech_ratio": 0.8,
+          "snr_db": 20.0
+        },
+        "detector_kind": "trained",
+        "detector_name": "CMModelAASIST",
+        "target": {
+          "selection": "explicit",
+          "user_id": "target-a"
+        },
+        "similarity": 0.3,
+        "enrolled": true,
+        "synthetic_backend": false,
+        "legacy_tier": "ALLOW",
+        "risk_score": 20.0,
+        "override": null,
+        "latched": false,
+        "latch_reason": null,
+        "latch_since_seq": null,
+        "acoustic_challenge_at": null
+      },
+      "expect": {
+        "identity": {
+          "status": "inconclusive"
+        }
+      }
+    },
+    {
+      "kind": "evidence",
+      "name": "identity_at_match_tie",
+      "input": {
+        "cm_llr": -2.0,
+        "quality": {
+          "duration_s": 4.04,
+          "rms_dbfs": -22.0,
+          "speech_ratio": 0.8,
+          "snr_db": 20.0
+        },
+        "detector_kind": "trained",
+        "detector_name": "CMModelAASIST",
+        "target": {
+          "selection": "explicit",
+          "user_id": "target-a"
+        },
+        "similarity": 0.5,
+        "enrolled": true,
+        "synthetic_backend": false,
+        "legacy_tier": "ALLOW",
+        "risk_score": 20.0,
+        "override": null,
+        "latched": false,
+        "latch_reason": null,
+        "latch_since_seq": null,
+        "acoustic_challenge_at": null
+      },
+      "expect": {
+        "identity": {
+          "status": "inconclusive",
+          "similarity": 0.5
+        }
+      }
+    },
+    {
+      "kind": "evidence",
+      "name": "identity_above_match",
+      "input": {
+        "cm_llr": -2.0,
+        "quality": {
+          "duration_s": 4.04,
+          "rms_dbfs": -22.0,
+          "speech_ratio": 0.8,
+          "snr_db": 20.0
+        },
+        "detector_kind": "trained",
+        "detector_name": "CMModelAASIST",
+        "target": {
+          "selection": "explicit",
+          "user_id": "target-a"
+        },
+        "similarity": 0.5001,
+        "enrolled": true,
+        "synthetic_backend": false,
+        "legacy_tier": "ALLOW",
+        "risk_score": 20.0,
+        "override": null,
+        "latched": false,
+        "latch_reason": null,
+        "latch_since_seq": null,
+        "acoustic_challenge_at": null
+      },
+      "expect": {
+        "identity": {
+          "status": "matched"
+        }
+      }
+    },
+    {
+      "kind": "legacy_tier",
+      "name": "legacy_tier_boundaries",
+      "config": {
+        "allow_threshold": 35.0,
+        "challenge_threshold": 70.0
+      },
+      "cases": [
+        {
+          "risk": 34.99,
+          "tier": "ALLOW"
+        },
+        {
+          "risk": 35.0,
+          "tier": "CHALLENGE"
+        },
+        {
+          "risk": 69.99,
+          "tier": "CHALLENGE"
+        },
+        {
+          "risk": 70.0,
+          "tier": "BLOCK"
+        }
+      ]
+    },
+    {
+      "kind": "policy_sequence",
+      "name": "oscillating_windows",
+      "note": "legacy tiers per window; the latch starts at the first BLOCK and never clears",
+      "windows": [
+        {
+          "legacy_tier": "ALLOW",
+          "expect_action": "ALLOW"
+        },
+        {
+          "legacy_tier": "CHALLENGE",
+          "expect_action": "CHALLENGE"
+        },
+        {
+          "legacy_tier": "ALLOW",
+          "expect_action": "ALLOW"
+        },
+        {
+          "legacy_tier": "BLOCK",
+          "expect_action": "BLOCK"
+        },
+        {
+          "legacy_tier": "ALLOW",
+          "expect_action": "BLOCK"
+        },
+        {
+          "legacy_tier": "CHALLENGE",
+          "expect_action": "BLOCK"
+        }
+      ]
+    }
+  ],
+  "invariants": []
+}

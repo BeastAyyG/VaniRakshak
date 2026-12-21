@@ -25,6 +25,11 @@ for p in [str(REPO_ROOT), str(BACKEND_ROOT)]:
 
 SAMPLE_RATE = 16000
 
+# Throwaway durable-latch store: never touch the real data/latch_store.sqlite.
+import tempfile  # noqa: E402
+
+os.environ["VR_LATCH_STORE_PATH"] = os.path.join(tempfile.mkdtemp(prefix="vr-latch-"), "latch_store.sqlite")
+
 
 @pytest.fixture(scope="session")
 def repo_root() -> Path:

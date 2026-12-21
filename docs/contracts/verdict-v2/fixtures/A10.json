@@ -1,0 +1,330 @@
+{
+  "fixture_id": "A10",
+  "contract_revision": "verdict-v2.r1",
+  "title": "Mute, gap, loss, replacement, reconnect and call end invalidate current evidence",
+  "rule": "A reset advances the epoch, drops buffered audio, requires a fresh full window, rejects late events and keeps any latch. Resync returns the authoritative policy. Disconnect/timeout is never authorization.",
+  "steps": [
+    {
+      "kind": "session",
+      "name": "mute_then_fresh_window",
+      "ops": [
+        {
+          "op": "push",
+          "audio": "speech",
+          "cm_llr": 3.0,
+          "asv": 0.9,
+          "enrolled": true,
+          "expect": {
+            "seq": 1,
+            "epoch": 1,
+            "acoustic.status": "available",
+            "acoustic.score": 0.0474,
+            "policy.action": "ALLOW"
+          }
+        },
+        {
+          "op": "reset",
+          "reason": "mute",
+          "event_id": "r1",
+          "epoch": 1,
+          "expect_admit": "ok",
+          "expect": {
+            "epoch": 2,
+            "fresh_window_required": true,
+            "policy.action": "UNASSESSED",
+            "policy.authorizes": false
+          }
+        },
+        {
+          "op": "reset",
+          "reason": "mute",
+          "event_id": "r1",
+          "epoch": 2,
+          "expect_admit": "duplicate"
+        },
+        {
+          "op": "reset",
+          "reason": "gap",
+          "event_id": "r2",
+          "epoch": 1,
+          "expect_admit": "late"
+        },
+        {
+          "op": "resync",
+          "expect": {
+            "epoch": 2,
+            "last_seq": 1,
+            "fresh_window_required": true,
+            "policy.action": "UNASSESSED"
+          }
+        },
+        {
+          "op": "push",
+          "audio": "speech",
+          "samples": 16000,
+          "expect_none": true
+        },
+        {
+          "op": "push",
+          "audio": "speech",
+          "cm_llr": 3.0,
+          "asv": 0.9,
+          "enrolled": true,
+          "expect": {
+            "seq": 2,
+            "epoch": 2,
+            "acoustic.status": "available",
+            "policy.action": "ALLOW"
+          }
+        }
+      ]
+    },
+    {
+      "kind": "session",
+      "name": "reset_keeps_latch",
+      "ops": [
+        {
+          "op": "push",
+          "audio": "speech",
+          "cm_llr": -8.0,
+          "asv": 0.02,
+          "enrolled": true,
+          "expect": {
+            "policy.action": "BLOCK",
+            "policy.latch.active": true
+          }
+        },
+        {
+          "op": "reset",
+          "reason": "replacement",
+          "event_id": "r3",
+          "epoch": 1,
+          "expect_admit": "ok",
+          "expect": {
+            "epoch": 2,
+            "policy.action": "BLOCK",
+            "policy.latch.active": true,
+            "fresh_window_required": true
+          }
+        }
+      ]
+    },
+    {
+      "kind": "session",
+      "name": "silence_window_never_allows",
+      "ops": [
+        {
+          "op": "push",
+          "audio": "silence",
+          "cm_llr": 3.0,
+          "asv": 0.9,
+          "enrolled": true,
+          "expect": {
+            "acoustic.status": "unavailable",
+            "acoustic.reason": "silence",
+            "acoustic.score": null,
+            "policy.action": "UNASSESSED",
+            "policy.authorizes": false
+          }
+        }
+      ]
+    },
+    {
+      "kind": "client_parse",
+      "name": "expired_verdict_not_authorized",
+      "message": {
+        "type": "verdict",
+        "schema_version": 2,
+        "contract_revision": "verdict-v2.r1",
+        "session_id": "fx-live",
+        "seq": 1,
+        "epoch": 1,
+        "freshness": {
+          "mode": "live",
+          "issued_at_ms": 1000000,
+          "expires_at_ms": 1003000,
+          "ttl_ms": 3000,
+          "ttl_provisional": true,
+          "audio_window": {
+            "samples": 64640,
+            "sample_rate": 16000,
+            "duration_ms": 4040
+          }
+        },
+        "acoustic": {
+          "status": "available",
+          "score": 0.0474,
+          "score_kind": "cm_logistic_uncalibrated",
+          "calibrated": false,
+          "cm_llr": 3.0,
+          "label": null,
+          "label_reason": "no_approved_boundary",
+          "quality": null,
+          "reason": null,
+          "provenance": {
+            "detector": "CMModelAASIST",
+            "kind": "trained",
+            "calibration": "provisional_uncalibrated"
+          }
+        },
+        "identity": {
+          "status": "matched",
+          "similarity": 0.9,
+          "backend": "real",
+          "reason": null,
+          "target": {
+            "selection": "explicit",
+            "user_id": "target-a",
+            "peer_id": null,
+            "peer_verified": false
+          },
+          "thresholds": {
+            "match_above": 0.5,
+            "mismatch_below": 0.1,
+            "provisional": true
+          }
+        },
+        "policy": {
+          "action": "ALLOW",
+          "window_action": "ALLOW",
+          "authorizes": true,
+          "override": null,
+          "override_reason": null,
+          "reasons": [],
+          "latch": {
+            "active": false,
+            "reason": null,
+            "since_seq": null,
+            "resolution": null
+          },
+          "interlock_active": false,
+          "challenge_open": false,
+          "basis": "legacy_fusion_provisional",
+          "thresholds": {
+            "acoustic_challenge_at": null,
+            "provisional": true
+          },
+          "risk_score": 12.0
+        },
+        "context": {
+          "risk_weight": 0.0,
+          "semantic_risk": 0.0
+        },
+        "legacy": {
+          "risk_score": 12.0,
+          "p_spoof": 0.12,
+          "tier": "ALLOW",
+          "p_spoof_semantics": "legacy_fused_posterior_not_acoustic",
+          "metrics": {}
+        },
+        "challenge": null,
+        "semantic": null,
+        "receipt_hash": "fixture"
+      },
+      "now_ms": 1003000,
+      "expect": {
+        "authorized": false,
+        "expired": true
+      }
+    },
+    {
+      "kind": "client_parse",
+      "name": "fresh_verdict_authorized",
+      "message": {
+        "type": "verdict",
+        "schema_version": 2,
+        "contract_revision": "verdict-v2.r1",
+        "session_id": "fx-live",
+        "seq": 1,
+        "epoch": 1,
+        "freshness": {
+          "mode": "live",
+          "issued_at_ms": 1000000,
+          "expires_at_ms": 1003000,
+          "ttl_ms": 3000,
+          "ttl_provisional": true,
+          "audio_window": {
+            "samples": 64640,
+            "sample_rate": 16000,
+            "duration_ms": 4040
+          }
+        },
+        "acoustic": {
+          "status": "available",
+          "score": 0.0474,
+          "score_kind": "cm_logistic_uncalibrated",
+          "calibrated": false,
+          "cm_llr": 3.0,
+          "label": null,
+          "label_reason": "no_approved_boundary",
+          "quality": null,
+          "reason": null,
+          "provenance": {
+            "detector": "CMModelAASIST",
+            "kind": "trained",
+            "calibration": "provisional_uncalibrated"
+          }
+        },
+        "identity": {
+          "status": "matched",
+          "similarity": 0.9,
+          "backend": "real",
+          "reason": null,
+          "target": {
+            "selection": "explicit",
+            "user_id": "target-a",
+            "peer_id": null,
+            "peer_verified": false
+          },
+          "thresholds": {
+            "match_above": 0.5,
+            "mismatch_below": 0.1,
+            "provisional": true
+          }
+        },
+        "policy": {
+          "action": "ALLOW",
+          "window_action": "ALLOW",
+          "authorizes": true,
+          "override": null,
+          "override_reason": null,
+          "reasons": [],
+          "latch": {
+            "active": false,
+            "reason": null,
+            "since_seq": null,
+            "resolution": null
+          },
+          "interlock_active": false,
+          "challenge_open": false,
+          "basis": "legacy_fusion_provisional",
+          "thresholds": {
+            "acoustic_challenge_at": null,
+            "provisional": true
+          },
+          "risk_score": 12.0
+        },
+        "context": {
+          "risk_weight": 0.0,
+          "semantic_risk": 0.0
+        },
+        "legacy": {
+          "risk_score": 12.0,
+          "p_spoof": 0.12,
+          "tier": "ALLOW",
+          "p_spoof_semantics": "legacy_fused_posterior_not_acoustic",
+          "metrics": {}
+        },
+        "challenge": null,
+        "semantic": null,
+        "receipt_hash": "fixture"
+      },
+      "now_ms": 1000100,
+      "expect": {
+        "authorized": true,
+        "expired": false
+      }
+    }
+  ],
+  "invariants": []
+}

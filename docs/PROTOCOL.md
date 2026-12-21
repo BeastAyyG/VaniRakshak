@@ -64,7 +64,7 @@ and closes the socket with code `1000`. Like the ack, it has no
 `tier`/`risk_score`. The session is also gone from REST, so a challenge grade
 for it returns `404`.
 
-**`claimed_identity` fallback:** when omitted (or `""`), the server does not
+**`claimed_identity` fallback (v1 only; v2 never falls back, see section 10):** when omitted (or `""`), the server does not
 simply skip ASV — it falls back to the identity of whichever anchor is loaded
 (`GET /api/v1/health`'s `anchor.user_id`), so speaker verification runs by
 default with the one enrolled voice this system currently ships. This applies
@@ -400,7 +400,7 @@ alert payload it already received.
 | `VR_PORT` | `8000` | Backend listen port |
 | `VR_HOST` | `127.0.0.1` | Backend bind host |
 | `VR_CORS_ORIGINS` | `http://localhost:3001,http://127.0.0.1:3001` | Browser origins allowed by CORS |
-| `VR_API_KEYS` | *(unset)* | **Enables authentication.** Comma-separated `key_id:secret[:scopes[:users]]`. `scopes` is `\|`-separated from `stream`, `analyze`, `enroll`, `audit`, or `*`; it defaults to `stream\|enroll\|analyze` — **`audit` is deliberately excluded**, since that chain records who was scored and when. `users` is a `\|`-separated allowlist of `user_id` values the key may enroll or claim, or `*`. **Unset means every route is open** and the server logs a warning at startup. |
+| `VR_API_KEYS` | *(unset)* | **Enables authentication.** Comma-separated `key_id:secret[:scopes[:users]]`. `scopes` is `\|`-separated from `stream`, `analyze`, `enroll`, `audit`, `release` (never implied by `*`; releases one session's BLOCK latch), or `*`; it defaults to `stream\|enroll\|analyze` — **`audit` is deliberately excluded**, since that chain records who was scored and when. `users` is a `\|`-separated allowlist of `user_id` values the key may enroll or claim, or `*`. **Unset means every route is open** and the server logs a warning at startup. |
 | `VR_REQUIRE_AUTH` | `0` | `1` makes the server refuse to start when `VR_API_KEYS` is empty, instead of running open. Set this in any deployment. |
 | `VR_RATE_LIMIT_ANALYZE` | `60` | Per-key requests/minute for `/analyze`, `/analyze/audio` and `/verify-speaker`; `0` disables. In-process only — it does not coordinate across workers. |
 | `VR_RATE_LIMIT_ENROLL` | `10` | Per-key requests/minute for `POST /v1/enroll`; tighter than analyze because it writes a voiceprint. `0` disables. |
@@ -439,6 +439,9 @@ alert payload it already received.
 | `VR_MODEL_PATH` | `ml/checkpoints/best_model.pt` | Overrides the checkpoint `ml_bridge.py` loads for `target_speaker` / `POST /v1/verify-speaker` |
 | `VR_AUDIT_PATH` | `data/audit_log.jsonl` | Durable JSONL file for the hash-chained audit log, reloaded and re-verified on restart; empty disables persistence (in-memory ring only) |
 | `VR_AUDIT_MAX_EVENTS` | `10000` | Cap on the in-memory audit ring (the file keeps the full record) |
+| `VR_LATCH_STORE_PATH` | `data/latch_store.sqlite` | SQLite file for BLOCK latches so they survive a restart (section 10.6); `off` = memory only. Gitignored runtime state |
+| `VR_LATCH_MAX_ENTRIES` | `10000` | Cap on stored latch records (released ones are evicted first) |
+| `VR_ALLOW_UNAUTHENTICATED_RELEASE` | `0` | `1` lets the latch-release route run with auth disabled. Local development only |
 | `VR_ENROL_STORE_PATH` | *(unset — in memory)* | Directory for the persistent, encrypted enrolment store (docs/15 N4). Unset: enrolments are lost on restart |
 | `VR_ENROL_STORE_KEY` | *(unset)* | 32-byte key, base64 or hex, sealing each record with AES-256-GCM. Required when `VR_ENROL_STORE_PATH` is set; the server refuses to start without it |
 | `VR_ASV_COHORT_DIR` | `data/other_speakers` | Non-target speakers (16-bit mono WAVs, up to 20 used) for per-user ASV calibration at enrolment (docs/14 W5). Missing or fewer than 5 clips: the enrolment falls back to the anchor's calibration and records that in its QA summary |
@@ -464,3 +467,296 @@ contract:
 pytest vanirakshak-backend/tests/test_stream_e2e.py
 python scripts/integration_check.py
 ```
+
+## 10. Verdict contract v2 (`verdict-v2.r1`)
+
+Status: **draft for owner review** (issue #28). Machine-readable schema:
+`docs/contracts/verdict-v2/verdict.schema.json`. Canonical shared fixtures
+A01-A10: `docs/contracts/verdict-v2/fixtures/`. Sections 1-9 describe the
+legacy (v1) contract and stay in force for any client that does not ask for v2.
+
+Every number named here is **provisional**: none has been calibrated on dev
+data, and none is copied from the legacy fused 0-100 scale. The envelope
+repeats the provisional values (`freshness.ttl_provisional`,
+`identity.thresholds`, `policy.thresholds`) so a client never hardcodes them.
+
+### 10.1 Why
+
+The v1 verdict is one fused number. `p_spoof` mixes the countermeasure,
+speaker similarity, prosody, channel and context; the dashboard and the REST
+report read it back as "acoustic anomaly", "vocoder boundary" and a clone or
+splice label. v2 keeps three things apart:
+
+| Block | Answers | Inputs |
+|---|---|---|
+| `acoustic` | What does the audio itself show? | detector output and audio quality only |
+| `identity` | How similar is it to the selected target? | similarity, target selection, ASV backend |
+| `policy` | What does the server do? | legacy fused tier (provisional), override, latch, acoustic availability |
+
+Legacy `p_spoof`, `risk_score` and `tier` keep their v1 meaning inside
+`legacy`. They are never the acoustic score.
+
+### 10.2 Negotiation and compatibility
+
+The client opts in with `"protocol": {"verdict_schema": 2}` in the handshake
+(WebSocket), `verdict_schema=2` (form field of `POST /v1/analyze`) or
+`"verdict_schema": 2` (body of `POST /v1/sessions`). Without it the server
+behaves exactly as v1, including the blank-claim anchor fallback (section 1).
+`verdict_schema` of 1 or 2 is accepted; anything else is `unsupported_schema`.
+The v2 `session_ack` adds `verdict_schema`, `contract_revision`, `epoch`,
+`required_sample_rate`, `target` and `provisional`; a server without v2 sends
+the v1 ack, which is how a new client detects an old server.
+
+| Client | Server | Result |
+|---|---|---|
+| old (v1 handshake) | new | Flat v1 verdicts and v1 ack, unchanged keys. Blank claim still resolves to the loaded anchor (legacy decision, marked `legacy_fallback`). Text frames after the handshake are ignored as before. A malformed handshake now closes `1007` with an `error` message instead of an unhandled exception. |
+| new (v2) | new | v2 envelopes, strict handshake, control events. |
+| new (v2) | old | The old server ignores `protocol` and `target`, sends the v1 ack and flat verdicts. The SDK sets `negotiated_schema = 1`, reports `acoustic.status = "unavailable"` with reason `legacy_only_evidence`, identity `unavailable`, and `authorized()` is always false. A blank claim is resolved to the anchor by the old server; the SDK cannot prevent that. |
+| new (v2) | new, v2 handshake invalid | `error` message, then close `1007`. No session is created. |
+
+A v2 message has no top-level `tier` or `risk_score`, so a v1 parser that
+receives one skips it by shape; it can never read it as ALLOW.
+
+### 10.3 Handshake (v2)
+
+```json
+{
+  "session_id": "optional-unique-id",
+  "sample_rate": 16000,
+  "protocol": {"verdict_schema": 2},
+  "target": {"mode": "explicit", "user_id": "enrolled-profile", "peer_id": "optional-peer-id"},
+  "caller_id": "", "transaction_value_inr": 0, "origin_country": "IN", "prior_fraud_score": 0,
+  "api_key": ""
+}
+```
+
+* `target.mode`: `explicit` (non-blank `user_id` required), `none`, or
+  `server_default_anchor` (only if the server has an anchor loaded, else
+  `target_unavailable`). Absent `target` means `none`.
+* A blank or absent claim **never** selects the loaded anchor. A v2 handshake
+  that sets `claimed_identity` without `target` is rejected (`invalid_handshake`, field `target`).
+* `sample_rate` is required and must be the integer `16000` (mono int16 PCM).
+  Missing, non-integer, boolean or other rates are rejected; the client
+  resamples. (v1 still accepts any integer from 1 to 192000, as before; zero, negative, out-of-range, non-numeric and boolean values now close `1007`.)
+* `session_id` identifies the call and must match `[A-Za-z0-9._:-]{1,64}`; it must not be live
+  (`session_id_in_use`) but is meant to be reused across reconnects (section 10.6). v1 still lets a duplicate id replace a live session.
+* Numeric fields must be finite and in range (`prior_fraud_score` in 0..1,
+  `transaction_value_inr` >= 0); strings are length-bounded.
+
+Rejection: `{"type":"error","code":...,"field":...,"detail":...,"contract_revision":...}`
+(plus `required_sample_rate` or `supported` where relevant), then close **`1007`**.
+Codes: `invalid_handshake`, `sample_rate_unsupported`, `unsupported_schema`,
+`session_id_in_use`, `target_unavailable`. Close codes: `1003` first frame was
+not JSON (unchanged), `1008` authentication/authorization (unchanged, and
+checked before v2 validation so an unauthenticated caller learns nothing),
+`1007` invalid handshake.
+
+### 10.4 Verdict envelope
+
+Fields are listed in the schema. Summary:
+
+* `seq` (per session, strictly increasing), `epoch` (evidence epoch, section 10.6).
+* `freshness`: `mode` `live|batch`, `issued_at_ms`, `expires_at_ms`
+  (`issued + ttl_ms`, provisional 3000 ms; `null` for batch/file verdicts),
+  `audio_window`.
+* `acoustic`: `status` `available|unavailable|simulated`; `score` (null unless
+  available), `score_kind: "cm_logistic_uncalibrated"`, `calibrated: false`,
+  `cm_llr`, `label: null` (no approved boundary), `quality`
+  (`duration_s`, `rms_dbfs`, `speech_ratio`, `snr_db`), `reason`, `provenance`.
+  `score = 1 / (1 + exp(cm_llr))`, higher = more spoof-like. It is a monotone
+  squash of an uncalibrated LLR: **not a probability, not comparable with
+  `p_spoof`, and carries no threshold.** Reasons: `silence`,
+  `insufficient_speech`, `poor_audio_quality`, `detector_nonfinite`,
+  `no_window`, `stub_detector`, `legacy_only_evidence` (client side). The
+  default heuristic stub detector reports `simulated` with a null score.
+* `identity`: `status` `matched|mismatched|inconclusive|unenrolled|unavailable|simulated|no_target`;
+  `similarity` (null unless matched/mismatched/inconclusive), `target`
+  (`selection` `explicit|server_default_anchor|legacy_fallback|none`, `user_id`,
+  `peer_id`, `peer_verified: false`), `backend` `real|synthetic`, `reason`,
+  `thresholds` (provisional). `peer_verified` is always false: nothing in this
+  revision binds the audio to a peer or profile. A manual identity check on a
+  client is not acoustic evidence.
+* `policy`: `action` `ALLOW|UNASSESSED|CHALLENGE|BLOCK`, `window_action`,
+  `authorizes`, `override`/`override_reason` (recomputed every window: a null
+  override clears the previous reason), `reasons`, `latch`, `interlock_active`,
+  `challenge_open`, `basis: "legacy_fusion_provisional"`, `thresholds`, `risk_score`.
+* `context`, `legacy` (v1 meanings, plus `metrics`), `challenge`, `semantic`, `receipt_hash`.
+
+The envelope carries no clone, splice, vocoder, retention or payment claim.
+Those must not be inferred from `policy`, `identity` or `legacy.tier`.
+
+### 10.5 Rules (server and client)
+
+* **Acoustic independence.** `acoustic` is built from the detector output and
+  the audio window only. Changing only speaker, target, context or the fused
+  tier leaves `acoustic` byte-identical (A01, A02, A09).
+* **Ties resolve to the more severe outcome.** Identity: similarity strictly
+  above `match_above` is `matched`, strictly below `mismatch_below` is
+  `mismatched`, a value at either boundary is `inconclusive`. Legacy fused
+  tier: risk equal to a threshold takes the higher tier (35 -> CHALLENGE,
+  70 -> BLOCK). Action severity is `ALLOW < UNASSESSED < CHALLENGE < BLOCK`;
+  combining sources takes the maximum. (A08)
+* **No reassurance without evidence.** If `acoustic.status != "available"` the
+  action can never be `ALLOW`; an otherwise-ALLOW window becomes `UNASSESSED`.
+  Escalations from other evidence (CHALLENGE, BLOCK) are kept. (A04)
+* **Optional acoustic floor.** `VR_V2_ACOUSTIC_CHALLENGE_AT` (default unset =
+  disabled): an `available` acoustic score at or above it forces at least
+  CHALLENGE, so a strong voice match cannot offset it. Disabled until a
+  boundary is approved on dev data. (A03)
+* **Latch.** After the first BLOCK window the action stays `BLOCK`
+  (`policy.latch.active`) for the rest of the session, whatever later windows
+  say. Only the server-side authenticated release call (section 10.6) can clear
+  it. `latch.resolution` is always null (r1 schema); a release shows as the
+  reason string `latch_released`. `interlock_active` mirrors the latch. (A07)
+* **Expiry.** A live verdict authorizes nothing at or after `expires_at_ms`. A
+  client that has received no verdict within `ttl_ms` treats the call as
+  `UNASSESSED`.
+* **Fail closed.** A client authorizes only when a parsed v2 verdict has
+  `policy.action == "ALLOW"`, `policy.authorizes`, `acoustic.status == "available"`,
+  no active latch or interlock, and is unexpired. A missing, unparsable or
+  unknown-enum field, a disconnect, a timeout, a `session_closed`, or a v1
+  server is **never** authorization. A missing `tier` must not default to ALLOW.
+* **Clients must not** recompute levels, persistence or resets from scores;
+  they display `policy` and obey `expires_at_ms`, `epoch` and `latch`.
+
+### 10.6 Control events, reset and resync (v2 sessions only)
+
+Text frames after the handshake. Binary frames must have an even length: an
+odd-length frame returns `{"type":"error","code":"malformed_frame"}` and is not
+scored.
+
+* `{"type":"evidence_reset","event_id":"<id>","epoch":<current>,"reason":"mute|gap|loss|replacement|reconnect|call_end","peer_id":"<if the handshake set one>","client_ts_ms":<optional finite number>}`
+  Admitted: buffered audio, fusion state, pending ASR window and any response
+  audio are dropped, `epoch` advances, and the server replies
+  `{"type":"evidence_reset_ack","epoch":N,"fresh_window_required":true,"policy":{...},"event_id":...}`.
+  The next verdict needs a fresh full 4.04 s window. The latch is **not** cleared.
+  `call_end` ends the session (`session_closed`, close `1000`). A late semantic
+  (ASR) callback from a previous epoch is discarded.
+* `{"type":"resync"}` returns `{"type":"policy_state","epoch","last_seq","fresh_window_required","policy"}`.
+  Read-only. With no current evidence the action is `UNASSESSED`, or `BLOCK` if latched.
+* Rejected: `{"type":"event_rejected","reason":...,"event_id":...,"epoch":...}` with reason
+  `malformed`, `nonfinite`, `duplicate`, `late` (epoch below current),
+  `out_of_range` (epoch above current), `wrong_peer`, `flood`. A rejected
+  event never establishes, refreshes or clears a verdict. (A06)
+* **Reconnect is a new connection of the same call.** It needs a new handshake and
+  starts at `epoch` 1 with `fresh_window_required` true; evidence from before the
+  disconnect is gone and the client must treat the call as `UNASSESSED` until a
+  fresh verdict arrives. A client must not reuse a verdict from before a mute, gap,
+  packet loss, stream replacement, reconnect or call end. (A10)
+* **An active BLOCK latch survives reconnect (F5).** For v2 sessions `session_id`
+  is the call identity. The server records the latch under `session_id` when it
+  is set and keeps it after the socket closes (including `call_end`). A later v2
+  handshake with the same `session_id` starts latched: the `session_ack` carries
+  `latch` (`active`, `restored`, `reason`, `since_seq` from the earlier
+  connection), `policy` (action `BLOCK`, reasons include `latch_restored`) and
+  `fresh_window_required`. `policy_state` and `evidence_reset_ack` carry
+  `latch_restored`. Verdicts after fresh valid audio stay `BLOCK` with
+  `policy.latch.active` true and `authorizes` false, whatever the window says;
+  `evidence_reset` never clears it. A different `session_id` inherits nothing.
+  The envelope fields are unchanged (`latch_restored` is only a reason string).
+  **Client rule:** reuse the same `session_id` for every reconnect within one
+  call and generate a new one only for a new call. A client that rotates the id on
+  reconnect gets an unlatched session and defeats the interlock, so a rotated id
+  must be treated as a new call, never as a continuation.
+  v1 sessions neither write nor read the registry (v1 clients share ids such as
+  `sdk-stream`).
+* **Durable latches.** The registry is stored in SQLite (`VR_LATCH_STORE_PATH`,
+  default `data/latch_store.sqlite`, gitignored; `off` = memory only, not for a
+  deployment). Each latch is committed (WAL, `synchronous=FULL`) before the
+  verdict that reports it, so a server restart or crash keeps it: the same
+  `session_id` reconnects as `BLOCK` with `latch_restored`. The store has a
+  schema version; a newer or unknown version is treated as unreadable.
+  Bounded to `VR_LATCH_MAX_ENTRIES` (10 000): released records are evicted
+  first, and dropping an active latch is logged at ERROR.
+  **Fail closed.** If the store cannot be opened, read or written, the server
+  still starts, logs the problem, moves an unreadable file to
+  `<path>.corrupt-<time>`, and marks the registry *degraded* (persistently, in
+  the new store). While degraded, every v2 `session_id` with no record is
+  `BLOCK`-latched with reason `latch_store_unreadable` (or
+  `latch_store_write_failed` if a write failed at run time), never clean.
+  Operators clear individual ids with the release call below.
+* **Authoritative release.** `POST /v1/sessions/{session_id}/latch/release`
+  with `{"reason": "<3-500 chars>"}` clears the latch of that one `session_id`
+  and nothing else. It is server-side only: it needs an API key whose scopes
+  list `release` explicitly (`*` does not include it; `VR_API_KEYS` entry
+  `key_id:secret:release`). With auth disabled it is refused (403) unless
+  `VR_ALLOW_UNAUTHENTICATED_RELEASE=1` is set (local development only; the actor
+  is then `dev-unauthenticated`). Responses: 200 `{"released":true,...,
+  "audit_receipt"}`, 401/403 auth, 422 missing or short reason, 404 no active
+  latch for that id, 500 the release could not be stored (the latch is
+  unchanged). Each release appends an audit-chain event (`tier`
+  `LATCH_RELEASE`, `caller_id` = key id) whose `verdict` holds exactly
+  `event`, `released_by`, `reason`, `released_at_ms`, `session_id`: no audio,
+  no personal data, no credential.
+  No client message (`evidence_reset`, `resync`, anything else), no model score
+  and no run of clean windows can release a latch; only this call.
+  After a release the next `policy_state`, `session_ack` and verdict for that
+  `session_id` carry the reason string `latch_released` and
+  `policy.latch.active` false; a live session drops back to
+  `fresh_window_required`. `policy.latch.resolution` stays `null`
+  (verdict-v2.r1 is unchanged, and there is no new wire field). If the call
+  produces a new BLOCK, it latches again.
+  Limits: memory-only mode (`off`) forgets latches on restart; a failed
+  challenge now latches durably with reason `challenge_failed`.
+
+The server cannot observe client-side mute or gaps; clients must send
+`evidence_reset`. Detecting dropped or substituted media on the server is
+B's received-audio work (#29) and is not part of this slice.
+
+* **Stalled peers (H-F6).** Every server-to-client send and every close on the stream is bounded by `VR_WS_SEND_TIMEOUT_S` (default 10 s). A client that stops reading is closed with **`1011`** (reason `send_timeout`) and its session is released, so its `session_id` can be reused; an active latch stays in the F5 registry. A client that connects and sends no handshake within `VR_WS_HANDSHAKE_TIMEOUT_S` (default 10 s) is closed with **`1008`** (reason `handshake_timeout`). Clients must keep reading while they send, and should bound their own sends.
+
+### 10.7 REST, alerts, audit
+
+* `POST /v1/analyze` with `verdict_schema=2` and `target_mode`
+  (`none|explicit|server_default_anchor`) / `target_user_id` adds `verdict_v2`
+  (the representative window) and `verdict_v2_summary` (window count, available
+  count, `any_block`, per-window acoustic status). Batch verdicts have
+  `freshness.mode = "batch"`. All v1 response fields are unchanged; in
+  particular `p_spoof`, `verdict` (policy-derived label) and the per-window
+  `acoustic_anomaly_score` / `vocoder_boundary_score` are fused-posterior
+  values, **not** acoustic evidence, and are slated for removal from clients.
+* `POST /v1/sessions` with `verdict_schema: 2` takes `target`; returns
+  `verdict_schema`, `contract_revision`, `target`.
+* Alerts (section 7) keep every v1 key and add `evidence` (schema, revision,
+  `seq`, `epoch`, `acoustic`, `identity`, `policy`) when a verdict is attached.
+  Consumers must read `evidence`, not infer acoustic or identity facts from `tier`.
+* Audit events gain `verdict` (digest: schema, revision, seq, epoch, acoustic
+  status/score/reason, identity status, target selection, policy action,
+  latch). It is part of the hash chain only when present, so existing chains
+  keep verifying. `GET /v1/audit` returns it (null for old events).
+
+### 10.8 Python SDK
+
+`StreamClient` requests v2 by default, consumes the ack, skips non-verdict
+messages (v1 returned the ack as an ALLOW verdict), exposes `negotiated_schema`,
+`epoch`, `reset_evidence()`, `resync()`, and raises `HandshakeRejected` on a
+refused handshake. `Verdict` keeps its v1 fields and adds `acoustic`,
+`identity`, `policy`, `action`, `is_expired()` and `authorized()`.
+`VaniRakshakClient.analyze_verdict()` is the REST v2 entry point. `analyze()`
+and `stream(verdict_schema=1)` keep the v1 behaviour.
+
+### 10.9 Conformance
+
+```bash
+pytest vanirakshak-backend/tests/test_verdict_v2_fixtures.py vanirakshak-backend/tests/test_verdict_v2_compat.py
+```
+
+Fixture ID to rule: A01/A02 acoustic independence; A03 both results shown;
+A04 unavailable audio; A05 target/claim states and legacy-only; A06 invalid
+events and handshakes; A07 override clearing and latch; A08 boundaries and
+oscillation; A09 no identity-derived acoustic or fabricated claims; A10
+reset, expiry and resync. Each fixture is a list of steps (`evidence`, `gate`,
+`handshake`, `negotiate`, `legacy_tier`, `policy_sequence`, `client_parse`,
+`session`) plus cross-step `invariants`; the reference runner is
+`vanirakshak-backend/tests/test_verdict_v2_fixtures.py`.
+
+### 10.10 Known limits of this revision
+
+* Acoustic score has no approved boundary or calibration; `label` stays null.
+* Action still comes from the legacy fused tier, whose weights include ASV and
+  context. Separating the action from fused weights needs calibrated evidence.
+* No peer binding (`peer_verified: false`), no server-side gap/loss detection.
+  Latch release is by API key only; there is no multi-party approval or
+  expiry of a latch.
+* The v1 path keeps its blank-claim anchor fallback and duplicate-session
+  replacement until clients migrate.

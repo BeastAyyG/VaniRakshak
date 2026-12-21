@@ -232,6 +232,18 @@ class AuditConfig:
 
 
 @dataclass(frozen=True)
+class LatchConfig:
+    # SQLite file holding BLOCK latches so they survive a restart. The value
+    # "off" keeps them in memory only (throwaway demos; a restart then forgets
+    # them). The default sits next to the audit chain and is gitignored.
+    store_path: str = _env(
+        "VR_LATCH_STORE_PATH",
+        str(Path(__file__).resolve().parent.parent.parent / "data" / "latch_store.sqlite"),
+    )
+    max_entries: int = _env_int("VR_LATCH_MAX_ENTRIES", 10_000)
+
+
+@dataclass(frozen=True)
 class ServerConfig:
     host: str = _env("VR_HOST", "127.0.0.1")
     port: int = _env_int("VR_PORT", 8000)
@@ -339,6 +351,7 @@ class Settings:
     fusion: FusionConfig = field(default_factory=FusionConfig)
     server: ServerConfig = field(default_factory=ServerConfig)
     audit: AuditConfig = field(default_factory=AuditConfig)
+    latch: LatchConfig = field(default_factory=LatchConfig)
     auth: AuthConfig = field(default_factory=AuthConfig)
     semantic: SemanticConfig = field(default_factory=SemanticConfig)
     challenge: ChallengeConfig = field(default_factory=ChallengeConfig)
