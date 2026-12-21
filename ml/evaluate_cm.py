@@ -220,6 +220,10 @@ def evaluate_checkpoint_on_audio(
     elif merge_layers:
         logger.info("Using WavLM merge prefix of %d hidden states", merge_layers)
 
+    # Only pass the list when the checkpoint has one, so the single-layer and
+    # prefix call shape is unchanged.
+    sel_kwargs = {"merge_layer_list": merge_layer_list} if merge_layer_list else {}
+
     logger.info("Loading WavLM feature extractor onto %s", dev)
     wavlm = WavLMModel.from_pretrained("microsoft/wavlm-base-plus")
     if dev.type == "cuda":
@@ -280,9 +284,7 @@ def evaluate_checkpoint_on_audio(
 
             with torch.no_grad():
                 w_out = wavlm(audio_t, output_hidden_states=True)
-                hidden = select_wavlm_features(
-                    w_out, layer_index, merge_layers, merge_layer_list
-                )
+                hidden = select_wavlm_features(w_out, layer_index, merge_layers, **sel_kwargs)
                 _, logits = model(hidden)
                 raw_llrs = (logits[:, 1] - logits[:, 0]).cpu().numpy()
                 llrs = cal_w * raw_llrs + cal_b
