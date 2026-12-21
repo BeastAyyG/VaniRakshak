@@ -7,6 +7,7 @@ reversal, pooling and export plumbing can be tested on CPU. Tests needing E's re
 """
 
 import copy
+import importlib.util
 
 import pytest
 import torch
@@ -56,9 +57,14 @@ def test_environment_report_is_read_only_and_reports_no_kernel_here():
     assert set(r) >= {"torch", "cuda_available", "mamba_ssm", "causal_conv1d", "real_kernel_importable"}
 
 
-def test_real_construction_fails_clearly_without_kernel():
-    if M.environment_report()["real_kernel_importable"]:
-        pytest.skip("mamba_ssm importable here; real-kernel tests belong to the pinned environment")
+def _hide_kernel(monkeypatch):
+    """Simulate an env without mamba_ssm so the no-fallback guarantee is tested everywhere."""
+    real = importlib.util.find_spec
+    monkeypatch.setattr(importlib.util, "find_spec", lambda n, *a, **k: None if n == "mamba_ssm" else real(n, *a, **k))
+
+
+def test_real_construction_fails_clearly_without_kernel(monkeypatch):
+    _hide_kernel(monkeypatch)
     with pytest.raises(ImportError, match="mamba_ssm"):
         M.Mamba2BidirHead()
     with pytest.raises(ImportError):
@@ -168,10 +174,9 @@ def _fake_factory():
     return M.Mamba2BidirHead(block_factory=_TestOnlyCausalFakeBlock)
 
 
-def test_registration_and_missing_kernel_fails_clearly(registry):
+def test_registration_and_missing_kernel_fails_clearly(registry, monkeypatch):
     R, _ = registry
-    if M.environment_report()["real_kernel_importable"]:
-        pytest.skip("kernel present")
+    _hide_kernel(monkeypatch)
     with pytest.raises(R.HeadNotRegisteredError):
         R.build_head(M.HEAD_ID)
     M.register()

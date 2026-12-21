@@ -91,3 +91,17 @@ def test_strict_save_reload_roundtrip():
     sd["bogus"] = torch.zeros(1)
     with pytest.raises(RuntimeError):
         h2.load_state_dict(sd, strict=True)
+
+
+@pytest.mark.parametrize("dtype", ["float16", "bfloat16"])
+def test_half_precision_forward_backward(dtype):
+    dt = getattr(torch, dtype)
+    if dt is torch.bfloat16 and torch.cuda.get_device_capability()[0] < 8:
+        pytest.skip("bf16 needs sm_80+; this GPU is older (not emulated on purpose)")
+    h = M.Mamba2BidirHead().to(DEV).train()
+    with torch.autocast("cuda", dtype=dt):
+        _, logits = h(_feats(2, 199))
+    logits.float().sum().backward()
+    assert torch.isfinite(logits).all()
+    bad = [n for n, p in h.named_parameters() if p.grad is None or not torch.isfinite(p.grad).all()]
+    assert not bad, bad
