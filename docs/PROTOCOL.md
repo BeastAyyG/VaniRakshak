@@ -663,6 +663,8 @@ The server cannot observe client-side mute or gaps; clients must send
 `evidence_reset`. Detecting dropped or substituted media on the server is
 B's received-audio work (#29) and is not part of this slice.
 
+* **Stalled peers (H-F6).** Every server-to-client send and every close on the stream is bounded by `VR_WS_SEND_TIMEOUT_S` (default 10 s). A client that stops reading is closed with **`1011`** (reason `send_timeout`) and its session is released, so its `session_id` can be reused; an active latch stays in the F5 registry. A client that connects and sends no handshake within `VR_WS_HANDSHAKE_TIMEOUT_S` (default 10 s) is closed with **`1008`** (reason `handshake_timeout`). Clients must keep reading while they send, and should bound their own sends.
+
 ### 10.7 REST, alerts, audit
 
 * `POST /v1/analyze` with `verdict_schema=2` and `target_mode`

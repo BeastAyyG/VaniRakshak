@@ -1005,36 +1005,58 @@ async def _handle_control_event(ws: WebSocket, sess: CallSession, text: str) -> 
     try:
         ev = json.loads(text)
     except Exception:
-        await ws.send_json(reject("malformed"))
+        await _send(ws, reject("malformed"))
         return False
     if not isinstance(ev, dict):
-        await ws.send_json(reject("malformed"))
+        await _send(ws, reject("malformed"))
         return False
     kind = ev.get("type")
     if kind == "resync":
         # Read-only: reports current server policy; creates no evidence.
-        await ws.send_json(sess.policy_state())
+        await _send(ws, sess.policy_state())
         return False
     if kind != "evidence_reset":
-        await ws.send_json(reject("malformed", ev.get("event_id")))
+        await _send(ws, reject("malformed", ev.get("event_id")))
         return False
     reason = ev.get("reason")
     if reason not in v2.RESET_REASONS:
-        await ws.send_json(reject("malformed", ev.get("event_id")))
+        await _send(ws, reject("malformed", ev.get("event_id")))
         return False
     ok, why = sess.gate.admit(ev)
     if not ok:
-        await ws.send_json(reject(why or "malformed", ev.get("event_id")))
+        await _send(ws, reject(why or "malformed", ev.get("event_id")))
         return False
     if reason == "call_end":
         sess.revoke("call_end")
-        await ws.send_json({"type": "session_closed", "session_id": sess.session_id, "reason": "call_end"})
+        await _send(ws, {"type": "session_closed", "session_id": sess.session_id, "reason": "call_end"})
         await _safe_ws_close(ws, 1000, reason="call_end")
         return True
     sess.invalidate_evidence(str(reason))
-    await ws.send_json({**sess.policy_state(), "type": "evidence_reset_ack", "reason": reason,
+    await _send(ws, {**sess.policy_state(), "type": "evidence_reset_ack", "reason": reason,
                         "event_id": ev.get("event_id")})
     return False
+
+
+WS_SEND_TIMEOUT_S = float(os.environ.get("VR_WS_SEND_TIMEOUT_S", "10") or 10)
+WS_HANDSHAKE_TIMEOUT_S = float(os.environ.get("VR_WS_HANDSHAKE_TIMEOUT_S", "10") or 10)
+
+
+class PeerStalled(Exception):
+    """A server->client send did not complete within WS_SEND_TIMEOUT_S."""
+
+
+async def _send(ws: WebSocket, msg: dict) -> None:
+    """Bounded send. A peer that stops reading fills the transport's write
+    buffer and an unbounded ``send_json`` would park this handler forever,
+    keeping the session (and its session_id) registered. On timeout the
+    socket is closed with 1011 and :class:`PeerStalled` ends the handler, whose
+    ``finally`` releases the session. The BLOCK latch is kept (F5 registry)."""
+    try:
+        await asyncio.wait_for(ws.send_json(msg), WS_SEND_TIMEOUT_S)
+    except asyncio.TimeoutError:
+        print(f"WebSocket send timed out after {WS_SEND_TIMEOUT_S}s; closing stalled peer")
+        await _safe_ws_close(ws, 1011, reason="send_timeout")
+        raise PeerStalled() from None
 
 
 async def _safe_ws_close(ws: WebSocket, code: int, reason: str = "") -> None:
@@ -1042,8 +1064,10 @@ async def _safe_ws_close(ws: WebSocket, code: int, reason: str = "") -> None:
     # connection_open(), so the legacy close() raises AttributeError
     # ('transfer_data_task'). The connection is torn down when this handler
     # returns anyway, so a failed close frame must never raise here.
+    # Bounded too: the close handshake needs the peer, and a stalled peer would
+    # otherwise park the handler here instead of in send.
     try:
-        await ws.close(code=code, reason=reason)
+        await asyncio.wait_for(ws.close(code=code, reason=reason), WS_SEND_TIMEOUT_S)
     except Exception:
         pass
 
@@ -1055,16 +1079,23 @@ async def stream_endpoint(ws: WebSocket) -> None:
     await ws.accept()
     # first message: JSON handshake
     try:
-        handshake_raw = await ws.receive_text()
+        handshake_raw = await asyncio.wait_for(ws.receive_text(), WS_HANDSHAKE_TIMEOUT_S)
         import json
         handshake = json.loads(handshake_raw)
+    except asyncio.TimeoutError:
+        # A peer that connects and never sends a handshake must not hold a task forever.
+        await _safe_ws_close(ws, 1008, reason="handshake_timeout")
+        return
     except Exception:
         await _safe_ws_close(ws, 1003)
         return
 
     async def _reject(err: v2.HandshakeError) -> None:
         # 1007 = invalid payload data: JSON, but not an acceptable handshake.
-        await ws.send_json(err.to_message())
+        try:
+            await _send(ws, err.to_message())
+        except PeerStalled:
+            return
         await _safe_ws_close(ws, 1007, reason=err.code)
 
     if not isinstance(handshake, dict):
@@ -1156,16 +1187,15 @@ async def stream_endpoint(ws: WebSocket) -> None:
                               "reason": state["policy"]["latch"]["reason"],
                               "since_seq": state["policy"]["latch"]["since_seq"]},
                     "fresh_window_required": state["fresh_window_required"], "policy": state["policy"]})
-    await ws.send_json(ack)
-
     try:
+        await _send(ws, ack)  # inside try: a stalled peer must not leave the session registered
         while True:
             msg = await ws.receive()
             if msg.get("type") == "websocket.disconnect":
                 break
             if sess.revoked is not None:
                 # docs/15 N4: the claimed identity was erased mid-call.
-                await ws.send_json({"type": "session_closed", "session_id": sid,
+                await _send(ws, {"type": "session_closed", "session_id": sid,
                                     "reason": sess.revoked})
                 await _safe_ws_close(ws, 1000, reason=sess.revoked)
                 break
@@ -1180,7 +1210,7 @@ async def stream_endpoint(ws: WebSocket) -> None:
             if schema == 2 and len(data) % 2 != 0:
                 # A truncated int16 frame cannot be scored, and must not shift
                 # the byte alignment of the stream. Never produces a verdict.
-                await ws.send_json({"type": "error", "code": "malformed_frame",
+                await _send(ws, {"type": "error", "code": "malformed_frame",
                                     "detail": "binary frame length must be even (int16 PCM)",
                                     "epoch": sess.epoch})
                 continue
@@ -1191,9 +1221,9 @@ async def stream_endpoint(ws: WebSocket) -> None:
             result = sess.push_chunk(pcm)
             if result is not None:
                 if schema == 2:
-                    await ws.send_json(result.verdict_v2)
+                    await _send(ws, result.verdict_v2)
                 else:
-                    await ws.send_json({
+                    await _send(ws, {
                         "timestamp_ms": result.timestamp_ms,
                         "risk_score": result.risk,
                         "p_spoof": result.p_spoof,
@@ -1250,7 +1280,11 @@ async def stream_endpoint(ws: WebSocket) -> None:
                         )
                     )
     except Exception as e:
-        print(f"WebSocket error: {e}")
+        if not isinstance(e, PeerStalled):
+            print(f"WebSocket error: {type(e).__name__}: {e}")
     finally:
         sess.buffer.wipe()
-        SESSIONS.pop(sid, None)
+        # Only drop the registry entry this handler owns (a same-id reconnect
+        # may already have replaced it after a stall).
+        if SESSIONS.get(sid) is sess:
+            SESSIONS.pop(sid, None)
