@@ -523,3 +523,52 @@ test("consumers: no unsupported verdict labels, fallbacks or claims in UI code",
   assert.ok(fs.readFileSync(path.join(appDir, "components/WaveformEvidenceTimeline.tsx"), "utf8").includes("viewOfWindow"));
   assert.ok(fs.readFileSync(path.join(appDir, "components/ForensicVerdictCard.tsx"), "utf8").includes("VerdictView"));
 });
+
+test("H-F8: contract_revision must be exactly verdict-v2.r1 (fail closed)", () => {
+  const cases = {
+    verdict_v9: env({ contract_revision: "verdict-v9" }),
+    wrong_type_number: env({ contract_revision: 2 }),
+    wrong_type_null: env({ contract_revision: null }),
+    wrong_type_object: env({ contract_revision: { r: "verdict-v2.r1" } }),
+    empty: env({ contract_revision: "" }),
+    case_variant: env({ contract_revision: "VERDICT-V2.R1" }),
+    missing: (() => { const e = env(); delete e.contract_revision; return e; })(),
+  };
+  assert.equal(parseVerdictMessage(env()).kind, "v2");
+  for (const [name, m] of Object.entries(cases)) {
+    assert.equal(parseVerdictMessage(m).kind, "malformed", name);
+    const s = applyMessage(live([env()]), m);
+    const v = viewOfSession(s, NOW);
+    assert.equal(v.authorized, false, name);
+    assert.equal(v.action, "UNASSESSED", name);
+    assert.equal(v.phase, "malformed", name);
+  }
+  // fresh evidenced ALLOW tagged v9 on a clean connection never authorizes
+  const v9 = viewOfSession(live([env({ contract_revision: "verdict-v9" })]), NOW);
+  assert.equal(v9.authorized, false);
+  assert.equal(v9.action, "UNASSESSED");
+});
+
+test("H-F8: batch verdict_v2 with a wrong revision is not accepted", () => {
+  const body = { verdict_v2: env({ contract_revision: "verdict-v9" }) };
+  const v = viewOfBatch(body, NOW);
+  assert.equal(v.authorized, false);
+  assert.equal(v.action, "UNASSESSED");
+});
+
+test("H-F8: captured real ALLOW verdict mutated to verdict-v9 is rejected", () => {
+  const capPath = process.env.VR_CAPTURED || "D:\\VaniRakshak-Complete\\private\\impl-h\\run-audit\\captured.json";
+  if (!fs.existsSync(capPath)) return; // private capture is optional locally
+  const cap = JSON.parse(fs.readFileSync(capPath, "utf8"));
+  const real = cap.ws.filter((m) => m.type === "verdict" && m.schema_version === 2);
+  assert.ok(real.length > 0);
+  for (const m of real) assert.equal(parseVerdictMessage(m).kind, "v2");
+  const allow = real.find((m) => m.policy && m.policy.action === "ALLOW") || real[0];
+  const mut = { ...clone(allow), contract_revision: "verdict-v9" };
+  assert.equal(parseVerdictMessage(mut).kind, "malformed");
+  const ack = cap.ws.find((m) => m.type === "session_ack");
+  const s = live([mut], ack);
+  const v = viewOfSession(s, (mut.freshness?.issued_at_ms ?? 0) + 10);
+  assert.equal(v.authorized, false);
+  assert.equal(v.action, "UNASSESSED");
+});

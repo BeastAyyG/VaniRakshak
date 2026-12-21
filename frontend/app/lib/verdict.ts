@@ -316,7 +316,11 @@ export function parseVerdictMessage(msg: unknown): ParseResult {
   if (!isObj(msg)) return { kind: "none" };
   if (msg.schema_version === 2) {
     try {
-      return { kind: "v2", verdict: parseV2(msg) };
+      // Structural errors keep their canonical names; then fail closed on any
+      // revision other than the exact contract revision (H-F8).
+      const verdict = parseV2(msg);
+      if (msg.contract_revision !== CONTRACT_REVISION) throw new ParseFail(msg.contract_revision === undefined ? "KeyError" : "ValueError", "contract_revision");
+      return { kind: "v2", verdict };
     } catch (e) {
       const kind = e instanceof ParseFail ? e.kind : "ValueError";
       return { kind: "malformed", error: `malformed_v2_verdict:${kind}` };
