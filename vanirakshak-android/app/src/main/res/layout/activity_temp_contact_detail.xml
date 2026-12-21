@@ -215,7 +215,7 @@
                     android:layout_height="wrap_content"
                     android:layout_weight="1"
                     android:fontFamily="sans-serif-medium"
-                    android:text="Voice-clone risk"
+                    android:text="Evidence status"
                     android:textColor="@color/ink"
                     android:textSize="14sp" />
 
@@ -225,9 +225,9 @@
                     android:layout_height="wrap_content"
                     android:fontFamily="sans-serif"
                     android:letterSpacing="-0.02"
-                    android:text="89%"
+                    android:text="--"
                     android:textColor="@color/error_tone"
-                    android:textSize="40sp"
+                    android:textSize="20sp"
                     android:textStyle="bold" />
             </LinearLayout>
 
@@ -238,7 +238,7 @@
                 android:layout_height="10dp"
                 android:layout_marginTop="12dp"
                 android:max="100"
-                android:progress="89"
+                android:progress="0"
                 android:progressTint="@color/error_deep" />
 
             <TextView
@@ -247,7 +247,7 @@
                 android:layout_height="wrap_content"
                 android:layout_marginTop="16dp"
                 android:fontFamily="sans-serif-medium"
-                android:text="AI voice-clone impersonation"
+                android:text="Collecting audio"
                 android:textColor="@color/ink"
                 android:textSize="16sp" />
 
@@ -256,7 +256,7 @@
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="4dp"
-                android:text="Synthetic vocoder artifacts detected. Speaker does not match the enrolled profile."
+                android:text="Nothing is assessed yet."
                 android:textColor="@color/body"
                 android:textSize="13sp" />
 
@@ -313,7 +313,7 @@
                     android:layout_width="0dp"
                     android:layout_height="wrap_content"
                     android:layout_weight="1"
-                    android:text="Acoustic analysis"
+                    android:text="Acoustic evidence"
                     android:textColor="@color/mute"
                     android:textSize="13sp" />
 
@@ -322,7 +322,7 @@
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
                     android:fontFamily="sans-serif-medium"
-                    android:text="94% synthetic"
+                    android:text="--"
                     android:textColor="@color/error_tone"
                     android:textSize="13sp" />
             </LinearLayout>
@@ -351,7 +351,7 @@
                     android:layout_width="0dp"
                     android:layout_height="wrap_content"
                     android:layout_weight="1"
-                    android:text="Voice profile match"
+                    android:text="Identity vs selected target"
                     android:textColor="@color/mute"
                     android:textSize="13sp" />
 
@@ -360,7 +360,7 @@
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
                     android:fontFamily="sans-serif-medium"
-                    android:text="26% match"
+                    android:text="--"
                     android:textColor="@color/error_tone"
                     android:textSize="13sp" />
             </LinearLayout>
@@ -389,7 +389,7 @@
                     android:layout_width="0dp"
                     android:layout_height="wrap_content"
                     android:layout_weight="1"
-                    android:text="Telephony channel"
+                    android:text="Telephony channel (not measured)"
                     android:textColor="@color/mute"
                     android:textSize="13sp" />
 
@@ -398,7 +398,7 @@
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
                     android:fontFamily="sans-serif-medium"
-                    android:text="PSTN - 8 kHz"
+                    android:text="Not measured"
                     android:textColor="@color/ink"
                     android:textSize="13sp" />
             </LinearLayout>

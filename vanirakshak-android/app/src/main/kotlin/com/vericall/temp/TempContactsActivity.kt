@@ -125,12 +125,12 @@ class TempContactsActivity : AppCompatActivity() {
             }
         })
 
-        // One-click demo: simulated AI voice-clone impersonation (Aarav Sharma)
+        // One-click demo: simulated impersonator scenario (Aarav Sharma); nothing is analyzed
         binding.btnDemoClone.setOnClickListener {
             openDetail("c1")
         }
 
-        // One-click demo: verified human voice (Priya Nair)
+        // One-click demo: simulated genuine-caller scenario (Priya Nair); not a verification
         binding.btnDemoGenuine.setOnClickListener {
             openDetail("c2")
         }
@@ -141,7 +141,7 @@ class TempContactsActivity : AppCompatActivity() {
     }
     fun openDetail(contactId: String) {
         val contact = VaniSampleData.getContactById(contactId) ?: VaniSampleData.contacts[0]
-        // Show real-time Android Notification with risk score
+        // Show the SIMULATED-scenario notification (no score)
         VaniNotificationHelper.showCallRiskNotification(this, contact, contact.defaultScenario)
 
         startActivity(
@@ -321,11 +321,11 @@ class TempContactsActivity : AppCompatActivity() {
                 append("✓ Call Screening & Telephony Interception: Active\n")
                 append("✓ Heads-up Scam Call Notifications: Enabled\n")
                 append("✓ Banking OTP & Financial Coercion Shield: Armed\n\n")
-                append("You can simulate incoming clone attacks or genuine calls anytime using the buttons below.")
+                append("You can run simulated scenarios (no audio is analyzed) anytime using the buttons below.")
             } else {
                 append("VaniRakshak requires permissions to protect live telephony sessions:\n\n")
                 if (!screeningOn) append("• Call Screening Role: Pending (detects incoming calls)\n")
-                if (!notificationsOn) append("• Notification Alerts: Disabled (shows real-time risk meter)\n\n")
+                if (!notificationsOn) append("• Notification Alerts: Disabled (shows live evidence status)\n\n")
                 append("Tap 'Open Setup' to grant the remaining permissions.")
             }
         }

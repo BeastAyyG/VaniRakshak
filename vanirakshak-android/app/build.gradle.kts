@@ -38,6 +38,14 @@ android {
     }
 }
 
+// D1: Kotlin defaulted to the running JDK (21) while Java is pinned to 17, which
+// fails JVM-target validation. Pin Kotlin to the same 17 so any JDK >= 17 builds.
+kotlin {
+    compilerOptions {
+        jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17)
+    }
+}
+
 
 dependencies {
     implementation(libs.androidx.core.ktx)

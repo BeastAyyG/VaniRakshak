@@ -121,6 +121,8 @@ object VaniCallRouter {
      */
     fun onEnded(context: Context) {
         VaniNotificationHelper.cancelAlert(context)
+        // Tell an open guard screen the call is over before the snapshot is cleared.
+        VaniRiskBus.publishLink(VaniRiskBus.Link.ENDED)
         context.stopService(Intent(context, VaniCallGuardService::class.java))
         CallStateStore.clear(context)
         // A new call must never replay the previous call's verdict: without

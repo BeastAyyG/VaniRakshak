@@ -12,7 +12,7 @@ Verified live on lab-beast 2026-10-09 (17/17 handshake steps PASS).
 
 Transport: WebSocket, text frames only. Every message is a JSON object with a
 string `type` field. Binary frames get a `PROTOCOL` error. Server binds
-`0.0.0.0:8001`. Implementation: `C:\VaniRakshak-voip\voip-signaling\server.py`
+`127.0.0.1:8001` (loopback only by default). To listen elsewhere set the environment variable `VR_SIGNALING_HOST` (and optionally `VR_SIGNALING_PORT`) before starting; a non-loopback bind logs a warning and the endpoint has no authentication. Emulators reach loopback through `10.0.2.2`; a phone on a LAN or Tailscale needs the override. Implementation: `C:\VaniRakshak-voip\voip-signaling\server.py`
 (asyncio + websockets), launched via
 `C:\VaniRakshak-voip\ops\launch_signaling.cmd`, logs at
 `C:\vr-out\voip-build-logs\signaling.log`.

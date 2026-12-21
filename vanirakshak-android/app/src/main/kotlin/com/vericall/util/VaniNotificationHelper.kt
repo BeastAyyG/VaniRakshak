@@ -14,6 +14,8 @@ import com.vericall.R
 import com.vericall.receiver.VaniNotificationActionReceiver
 import com.vericall.model.CallScenario
 import com.vericall.model.RiskLevel
+import com.vericall.presentation.EvidenceMapper
+import com.vericall.presentation.Tone
 import com.vericall.model.VaniContact
 import com.vericall.temp.TempContactDetailActivity
 import com.vericall.temp.TempContactsActivity
@@ -40,7 +42,11 @@ object VaniNotificationHelper {
     const val EXTRA_CALLER_ENROLLED = "vani.caller.enrolled"
 
     private const val TAG_ALERT = "vani_alert"
-    private const val TAG_LIVE = "vani_live"
+    /**
+     * The live notification IS the foreground-service notification: same id and a null tag,
+     * so a verdict replaces it in place and the call never shows two app notifications.
+     */
+    private val TAG_LIVE: String? = null
     private const val TAG_DEMO = "vani_demo"
 
     // ------------------------------------------------------------------ channels
@@ -54,7 +60,7 @@ object VaniNotificationHelper {
             "Incoming call alerts",
             NotificationManager.IMPORTANCE_HIGH
         ).apply {
-            description = "Alerts you the moment a call arrives, with the live clone-risk verdict."
+            description = "Alerts you the moment a call arrives, with what the server says about the call (not a clone verdict)."
             // The ringtone is already playing - do not stack a second sound on top.
             setSound(null, null)
             enableVibration(true)
@@ -66,7 +72,7 @@ object VaniNotificationHelper {
             "Live voice analysis",
             NotificationManager.IMPORTANCE_LOW
         ).apply {
-            description = "Ongoing clone-risk meter while a call is being analyzed."
+            description = "Ongoing evidence status while a call is being analyzed."
             setSound(null, null)
             enableVibration(false)
         }
@@ -214,40 +220,36 @@ object VaniNotificationHelper {
             .build()
     }
 
+    private fun toneColor(context: Context, tone: Tone): Int = ContextCompat.getColor(
+        context,
+        when (tone) {
+            Tone.ALERT -> R.color.risk_high
+            Tone.CAUTION -> R.color.risk_medium
+            Tone.NEUTRAL -> R.color.risk_neutral
+        }
+    )
+
     /**
-     * The live verdict. Replaces the notification in place every time the
-     * analyzer produces a new score, so the shade shows the current risk level.
+     * The live state. Replaces the notification in place whenever the evidence
+     * changes. The text comes from [EvidenceMapper]: the server's action and the
+     * evidence status in words and a glyph, never a percentage, a risk meter, an
+     * "authentic" or "clone" claim, or a receipt.
      */
     fun showLiveRiskNotification(
         context: Context,
         callerName: String,
         callerPhone: String,
-        riskScore: Int,
-        syntheticScore: Int,
-        speakerMatch: Int,
-        level: RiskLevel,
-        message: String,
-        enrolled: Boolean = false,
-        tier: String? = null,
-        receiptHash: String? = null
+        snapshot: VaniRiskBus.Snapshot,
+        enrolled: Boolean = false
     ) {
         createChannels(context)
-
-        val label = tier ?: levelLabel(context, level)
-        val detail = context.getString(
-            R.string.notif_live_detail,
-            syntheticScore,
-            speakerMatch
-        )
-        var body = "$message • $detail"
-        if (!receiptHash.isNullOrBlank()) {
-            body += " • receipt ${receiptHash.take(8)}…"
-        }
+        val panel = EvidenceMapper.fromSnapshot(snapshot)
+        val body = panel.spoken()
 
         val notification = NotificationCompat.Builder(context, CHANNEL_LIVE)
             .setSmallIcon(R.drawable.ic_stat_shield)
-            .setContentTitle(context.getString(R.string.notif_live_title, label, riskScore))
-            .setContentText(body)
+            .setContentTitle("${panel.icon} ${panel.stateWord}")
+            .setContentText(panel.shortBody())
             .setStyle(
                 NotificationCompat.BigTextStyle()
                     .bigText(body)
@@ -257,8 +259,7 @@ object VaniNotificationHelper {
             .setCategory(NotificationCompat.CATEGORY_CALL)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
-            .setProgress(100, riskScore.coerceIn(0, 100), false)
-            .setColor(levelColor(context, level))
+            .setColor(toneColor(context, panel.tone))
             .setColorized(true)
             .setContentIntent(guardPendingIntent(context, callerName, callerPhone, 22, enrolled))
             .addAction(
@@ -278,7 +279,7 @@ object VaniNotificationHelper {
 
     // ------------------------------------------------------------------ demo + end
 
-    /** Demo path: shows the preset scenario verdict for a sample contact. */
+    /** Demo path: a canned scenario for a sample contact. Nothing is analyzed; it says so. */
     fun showCallRiskNotification(
         context: Context,
         contact: VaniContact,
@@ -286,12 +287,7 @@ object VaniNotificationHelper {
     ) {
         createChannels(context)
 
-        val label = levelLabel(context, scenario.level)
-        val body = context.getString(
-            R.string.notif_demo_detail,
-            scenario.acousticSyntheticScore,
-            scenario.speakerCosineScore
-        )
+        val body = context.getString(R.string.notif_demo_detail, scenario.demoLabel)
 
         val intent = Intent(context, TempContactDetailActivity::class.java).apply {
             putExtra(TempContactsActivity.EXTRA_CONTACT_ID, contact.id)
@@ -301,17 +297,16 @@ object VaniNotificationHelper {
 
         val notification = NotificationCompat.Builder(context, CHANNEL_ALERT)
             .setSmallIcon(R.drawable.ic_stat_shield)
-            .setContentTitle(context.getString(R.string.notif_demo_title, label, scenario.riskScore))
-            .setContentText(contact.name)
+            .setContentTitle(context.getString(R.string.notif_demo_title, contact.name))
+            .setContentText(body)
             .setStyle(
                 NotificationCompat.BigTextStyle()
-                    .bigText("${scenario.verdictTitle}\n$body")
+                    .bigText(body)
                     .setSummaryText(contact.name)
             )
             .setPriority(NotificationCompat.PRIORITY_MAX)
             .setCategory(NotificationCompat.CATEGORY_CALL)
-            .setProgress(100, scenario.riskScore.coerceIn(0, 100), false)
-            .setColor(levelColor(context, scenario.level))
+            .setColor(toneColor(context, Tone.NEUTRAL))
             .setAutoCancel(true)
             .setOnlyAlertOnce(true)
             .setContentIntent(pending)
@@ -320,37 +315,31 @@ object VaniNotificationHelper {
         notifySafe(context, "$TAG_DEMO:${contact.id}", ID_ALERT, notification)
     }
 
-    /** Final verdict after the call disconnects. */
+    /** What the screen last said when the call disconnected. Not a final verdict and not a receipt. */
     fun showCallSummary(context: Context, callerName: String, snapshot: VaniRiskBus.Snapshot) {
         createChannels(context)
-        val label = levelLabel(context, snapshot.level)
-        val body = context.getString(
-            R.string.notif_summary_detail,
-            snapshot.risk,
-            snapshot.synthetic,
-            snapshot.speakerMatch
-        )
+        val panel = EvidenceMapper.fromSnapshot(snapshot)
+        val body = context.getString(R.string.notif_summary_detail, panel.headline)
 
         val notification = NotificationCompat.Builder(context, CHANNEL_ALERT)
             .setSmallIcon(R.drawable.ic_stat_shield)
-            .setContentTitle(context.getString(R.string.notif_summary_title, callerName, label))
+            .setContentTitle(context.getString(R.string.notif_summary_title, callerName, "${panel.icon} ${panel.stateWord}"))
             .setContentText(body)
-            .setStyle(NotificationCompat.BigTextStyle().bigText("${snapshot.message}\n$body"))
+            .setStyle(NotificationCompat.BigTextStyle().bigText("${panel.spoken()}\n$body"))
             .setPriority(NotificationCompat.PRIORITY_DEFAULT)
             .setCategory(NotificationCompat.CATEGORY_CALL)
-            .setColor(levelColor(context, snapshot.level))
+            .setColor(toneColor(context, panel.tone))
             .setAutoCancel(true)
             .setOnlyAlertOnce(true)
             .build()
 
         notifySafe(context, TAG_ALERT, ID_ALERT, notification)
     }
-
     // ------------------------------------------------------------------ plumbing
 
     private fun notifySafe(
         context: Context,
-        tag: String,
+        tag: String?,
         id: Int,
         notification: Notification
     ): Boolean = try {

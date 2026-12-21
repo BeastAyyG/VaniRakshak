@@ -83,7 +83,7 @@ object VaniScamShieldController {
         if (!isCallActive) return
 
         val summary = lastSnapshot?.let {
-            "${it.level.name}: ${it.risk}% risk (${it.message})"
+            com.vericall.presentation.EvidenceMapper.fromSnapshot(it).let { p -> "${p.stateWord}: ${p.headline}" }
         } ?: "Call ended. Normal disconnect."
 
         val finalPeak = maxOf(peakRiskRecorded, lastSnapshot?.risk ?: 0)
