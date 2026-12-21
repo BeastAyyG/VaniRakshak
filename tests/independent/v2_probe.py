@@ -47,12 +47,33 @@ def hs(**kw):
     return {k: v for k, v in d.items() if v is not None}
 
 
+
+SEND_TIMEOUT_S = float(os.environ.get("H_SEND_TIMEOUT_S", "10"))
+_PENDING = {}
+
+
+async def tx(ws, data):
+    """Send with a hard timeout, then read whatever the server already sent so a burst never
+    leaves the server blocked on a full socket buffer (messages are kept for the next drain)."""
+    await asyncio.wait_for(ws.send(data), SEND_TIMEOUT_S)
+    if not isinstance(data, (bytes, bytearray)):
+        return  # control/handshake: the caller reads the reply itself
+    buf = _PENDING.setdefault(id(ws), [])
+    while True:
+        try:
+            buf.append(json.loads(await asyncio.wait_for(ws.recv(), 0.005)))
+        except (asyncio.TimeoutError, websockets.ConnectionClosed, ValueError):
+            return
+
 async def rx(ws, t=4):
+    buf = _PENDING.get(id(ws))
+    if buf:
+        return buf.pop(0)
     return json.loads(await asyncio.wait_for(ws.recv(), t))
 
 
 async def drain(ws, t=1.5):
-    out = []
+    out = _PENDING.pop(id(ws), [])
     while True:
         try:
             out.append(await rx(ws, t))
@@ -62,7 +83,7 @@ async def drain(ws, t=1.5):
 
 async def rejected(frame, label, code="1007"):
     async with websockets.connect(URL) as ws:
-        await ws.send(json.dumps(frame))
+        await tx(ws, json.dumps(frame))
         msgs = await drain(ws, 3)
         try:
             await asyncio.wait_for(ws.wait_closed(), 3)
@@ -80,7 +101,7 @@ def is_verdict(m):
 
 async def stream(ws, secs, per=1):
     for _ in range(secs):
-        await ws.send(pcm())
+        await tx(ws, pcm())
     return [m for m in await drain(ws, 2.5)]
 
 
@@ -111,7 +132,7 @@ async def main():
 
     # --- valid v2 session, stub: nothing may authorize
     async with websockets.connect(URL) as ws:
-        await ws.send(json.dumps(hs(sid="h-v2-a")))
+        await tx(ws, json.dumps(hs(sid="h-v2-a")))
         ack = await rx(ws)
         check("v2 ack fields", ack.get("type") == "session_ack" and ack.get("verdict_schema") == 2
               and ack.get("epoch") == 1 and ack.get("required_sample_rate") == 16000, ack)
@@ -131,13 +152,13 @@ async def main():
         seqs = [v["seq"] for v in vs]
         check("seq strictly increasing", seqs == sorted(set(seqs)), seqs)
         # odd-length binary frame
-        await ws.send(b"\x01\x02\x03")
+        await tx(ws, b"\x01\x02\x03")
         m = await drain(ws, 2)
         check("odd-length frame -> malformed_frame error, connection stays open",
               any(x.get("code") == "malformed_frame" for x in m) and ws.close_code is None, [x.get("type") for x in m])
         # control events
         async def ev(frame):
-            await ws.send(json.dumps(frame))
+            await tx(ws, json.dumps(frame))
             return await drain(ws, 1.5)
         r = await ev({"type": "resync"})
         ps = [x for x in r if x.get("type") == "policy_state"]
@@ -165,13 +186,13 @@ async def main():
         r = await ev({"type": "evidence_reset", "event_id": "ok1", "epoch": epoch + 1, "reason": "mute"})
         check("duplicate event_id rejected", any(x.get("reason") == "duplicate" for x in r), [(x.get("type"), x.get("reason")) for x in r])
         # a short chunk after reset must not produce a verdict (fresh full window needed)
-        await ws.send(pcm(16000 * 2))
+        await tx(ws, pcm(16000 * 2))
         r = await drain(ws, 2)
         check("no verdict from <4.04 s after reset", not any(is_verdict(x) for x in r), [x.get("type") for x in r])
         # flood
         got = []
         for i in range(60):
-            await ws.send(json.dumps({"type": "evidence_reset", "event_id": "f%d" % i, "epoch": epoch + 1, "reason": "gap"}))
+            await tx(ws, json.dumps({"type": "evidence_reset", "event_id": "f%d" % i, "epoch": epoch + 1, "reason": "gap"}))
         got = await drain(ws, 2)
         check("event flood eventually rejected or bounded (no crash)", ws.close_code is None
               and any(x.get("reason") in ("flood", "late", "duplicate") for x in got if x.get("type") == "event_rejected"),
@@ -179,46 +200,46 @@ async def main():
         # unknown text frame must not crash
         r = await ev({"type": "totally_unknown"})
         check("unknown control type tolerated", ws.close_code is None, [x.get("type") for x in r])
-        await ws.send("not json at all")
+        await tx(ws, "not json at all")
         r = await drain(ws, 1.5)
         check("non-JSON text after handshake tolerated", ws.close_code is None, [x.get("type") for x in r])
 
     # --- duplicate live session id
     async with websockets.connect(URL) as w1:
-        await w1.send(json.dumps(hs(sid="h-dup")))
+        await tx(w1, json.dumps(hs(sid="h-dup")))
         await rx(w1)
         await rejected(hs(sid="h-dup"), "duplicate live session_id")
 
     # --- latch: force BLOCK, then reset, latch must hold
     async with websockets.connect(URL) as ws:
-        await ws.send(json.dumps(hs(sid="h-latch", target={"mode": "server_default_anchor"},
+        await tx(ws, json.dumps(hs(sid="h-latch", target={"mode": "server_default_anchor"},
                                     prior_fraud_score=1.0, transaction_value_inr=5000000)))
         ack = await rx(ws)
         check("anchor target ack", ack.get("type") == "session_ack" and ack["target"]["selection"] == "server_default_anchor", ack.get("target"))
         raw = wav_pcm("demo_04_impostor.wav")
         for i in range(0, min(len(raw), 16000 * 2 * 12), 32000):
-            await ws.send(raw[i:i + 32000])
+            await tx(ws, raw[i:i + 32000])
         vs = [m for m in await drain(ws, 3) if is_verdict(m)]
         acts = [v["policy"]["action"] for v in vs]
         check("latch: reached BLOCK (precondition)", "BLOCK" in acts, acts)
         if "BLOCK" in acts:
             first = acts.index("BLOCK")
             check("latch: BLOCK stays BLOCK once reached", all(a == "BLOCK" for a in acts[first:]), acts)
-            await ws.send(json.dumps({"type": "evidence_reset", "event_id": "L1", "epoch": ack["epoch"], "reason": "gap"}))
+            await tx(ws, json.dumps({"type": "evidence_reset", "event_id": "L1", "epoch": ack["epoch"], "reason": "gap"}))
             r = await drain(ws, 2)
             a = [x for x in r if x.get("type") == "evidence_reset_ack"]
             check("latch survives evidence_reset", a and a[0]["policy"]["action"] == "BLOCK" and a[0]["policy"]["latch"]["active"], a and a[0]["policy"])
-            await ws.send(json.dumps({"type": "resync"}))
+            await tx(ws, json.dumps({"type": "resync"}))
             r = await drain(ws, 2)
             p = [x for x in r if x.get("type") == "policy_state"]
             check("latch survives resync", p and p[0]["policy"]["action"] == "BLOCK", p and p[0]["policy"]["action"])
             for i in range(0, min(len(raw), 16000 * 2 * 8), 32000):
-                await ws.send(raw[i:i + 32000])
+                await tx(ws, raw[i:i + 32000])
             vs2 = [m for m in await drain(ws, 3) if is_verdict(m)]
             check("post-reset verdicts stay BLOCK", all(v["policy"]["action"] == "BLOCK" for v in vs2), [v["policy"]["action"] for v in vs2])
             check("no ALLOW-authorizing verdict at any point", all(authorizes_ok(v) for v in vs + vs2))
         # call_end closes the session
-        await ws.send(json.dumps({"type": "evidence_reset", "event_id": "L2", "epoch": ack["epoch"] + (1 if "BLOCK" in acts else 0), "reason": "call_end"}))
+        await tx(ws, json.dumps({"type": "evidence_reset", "event_id": "L2", "epoch": ack["epoch"] + (1 if "BLOCK" in acts else 0), "reason": "call_end"}))
         r = await drain(ws, 2)
         check("call_end -> session_closed", any(x.get("type") == "session_closed" for x in r), [x.get("type") for x in r])
 
@@ -232,18 +253,18 @@ async def main():
               and a.get("fresh_window_required") is True, {"latch": lt, "action": pol.get("action"), "epoch": a.get("epoch")})
 
     async with websockets.connect(URL) as ws:
-        await ws.send(json.dumps(hs(sid="h-latch")))
+        await tx(ws, json.dumps(hs(sid="h-latch")))
         ack = await rx(ws)
         latch_ack_ok(ack, "reconnect after call_end, same id")
-        await ws.send(json.dumps({"type": "resync"}))
+        await tx(ws, json.dumps({"type": "resync"}))
         p = [x for x in await drain(ws, 2) if x.get("type") == "policy_state"]
         check("reconnect: resync BLOCK and latch_restored", p and p[0]["policy"]["action"] == "BLOCK", p and p[0]["policy"])
-        await ws.send(json.dumps({"type": "evidence_reset", "event_id": "R1", "epoch": 1, "reason": "reconnect"}))
+        await tx(ws, json.dumps({"type": "evidence_reset", "event_id": "R1", "epoch": 1, "reason": "reconnect"}))
         a = [x for x in await drain(ws, 2) if x.get("type") == "evidence_reset_ack"]
         check("reconnect: evidence_reset does not clear restored latch", a and a[0]["policy"]["action"] == "BLOCK", a and a[0]["policy"]["action"])
         genuine = wav_pcm("demo_01_genuine.wav")
         for i in range(0, min(len(genuine), 16000 * 2 * 10), 32000):
-            await ws.send(genuine[i:i + 32000])
+            await tx(ws, genuine[i:i + 32000])
         vs = [m for m in await drain(ws, 3) if is_verdict(m)]
         check("reconnect: fresh genuine audio verdicts stay BLOCK/unauthorized/latched",
               len(vs) > 0 and all(v["policy"]["action"] == "BLOCK" and not v["policy"]["authorizes"] and v["policy"]["latch"]["active"] for v in vs),
@@ -254,18 +275,18 @@ async def main():
 
     # abrupt disconnect (no call_end), immediate reconnect, changed target, same id
     async with websockets.connect(URL) as ws:
-        await ws.send(json.dumps(hs(sid="h-abrupt", target={"mode": "server_default_anchor"})))
+        await tx(ws, json.dumps(hs(sid="h-abrupt", target={"mode": "server_default_anchor"})))
         ack = await rx(ws)
         raw = wav_pcm("demo_04_impostor.wav")
         for i in range(0, min(len(raw), 16000 * 2 * 12), 32000):
-            await ws.send(raw[i:i + 32000])
+            await tx(ws, raw[i:i + 32000])
         acts = [v["policy"]["action"] for v in await drain(ws, 3) if is_verdict(v)]
         check("abrupt: reached BLOCK (precondition)", "BLOCK" in acts, acts)
         ws.transport.abort() if hasattr(ws, "transport") else None
     ack2 = None
     for attempt in range(10):
         async with websockets.connect(URL) as ws2:
-            await ws2.send(json.dumps(hs(sid="h-abrupt", target={"mode": "none"})))
+            await tx(ws2, json.dumps(hs(sid="h-abrupt", target={"mode": "none"})))
             ack2 = await rx(ws2)
             if ack2.get("type") == "session_ack":
                 latch_ack_ok(ack2, "abrupt disconnect + immediate reconnect (attempt %d, target changed)" % (attempt + 1))
@@ -276,7 +297,7 @@ async def main():
 
     # different session_id starts unlatched; same audio is not forced to BLOCK by inheritance
     async with websockets.connect(URL) as ws:
-        await ws.send(json.dumps(hs(sid="h-latch-other")))
+        await tx(ws, json.dumps(hs(sid="h-latch-other")))
         ack = await rx(ws)
         lt = ack.get("latch") or {}
         check("different session_id: unlatched, not restored, epoch 1",
@@ -284,7 +305,7 @@ async def main():
 
     # v1 handshake with a latched id neither reads nor is affected
     async with websockets.connect(URL) as ws:
-        await ws.send(json.dumps({"sample_rate": 16000, "session_id": "h-latch"}))
+        await tx(ws, json.dumps({"sample_rate": 16000, "session_id": "h-latch"}))
         ack = await rx(ws)
         check("v1 handshake on latched id: v1 ack (no latch block)", ack.get("type") == "session_ack" and "latch" not in ack and "verdict_schema" not in ack, ack)
     # --- B-shaped handshake (Android VoIP client wire shape: vc-<call>-<user> id, target none + peer_id)
@@ -293,34 +314,34 @@ async def main():
     bh = hs(sid=bsid, target={"mode": "server_default_anchor", "peer_id": "bob"}, caller_id="voip:bob",
             transaction_value_inr=5000000, prior_fraud_score=1.0)
     async with websockets.connect(URL) as ws:
-        await ws.send(json.dumps(bh))
+        await tx(ws, json.dumps(bh))
         ack = await rx(ws)
         check("B-shaped handshake accepted (peer_id under target)", ack.get("type") == "session_ack" and ack.get("session_id") == bsid, ack)
         raw = wav_pcm("demo_04_impostor.wav")
         for i in range(0, min(len(raw), 16000 * 2 * 12), 32000):
-            await ws.send(raw[i:i + 32000])
+            await tx(ws, raw[i:i + 32000])
         bacts = [v["policy"]["action"] for v in await drain(ws, 3) if is_verdict(v)]
         check("B-shaped: BLOCK reachable via context (precondition)", "BLOCK" in bacts, bacts)
     async with websockets.connect(URL) as ws:
-        await ws.send(json.dumps(bh))
+        await tx(ws, json.dumps(bh))
         ack = await rx(ws)
         if "BLOCK" in bacts:
             latch_ack_ok(ack, "B-shaped reconnect, same vc- id")
-            await ws.send(json.dumps({"type": "evidence_reset", "event_id": "b-r1", "epoch": ack["epoch"], "reason": "reconnect", "peer_id": "bob"}))
+            await tx(ws, json.dumps({"type": "evidence_reset", "event_id": "b-r1", "epoch": ack["epoch"], "reason": "reconnect", "peer_id": "bob"}))
             a = [x for x in await drain(ws, 2) if x.get("type") == "evidence_reset_ack"]
             check("B-shaped reconnect reset (peer_id bob) acked, latch kept, latch_restored exposed",
                   a and a[0]["policy"]["action"] == "BLOCK" and a[0].get("latch_restored") is True, a and {k: a[0].get(k) for k in ("latch_restored", "fresh_window_required")})
-            await ws.send(json.dumps({"type": "evidence_reset", "event_id": "b-r2", "epoch": ack["epoch"] + 1, "reason": "gap", "peer_id": "mallory"}))
+            await tx(ws, json.dumps({"type": "evidence_reset", "event_id": "b-r2", "epoch": ack["epoch"] + 1, "reason": "gap", "peer_id": "mallory"}))
             r = await drain(ws, 2)
             check("wrong peer_id reset rejected (wrong_peer)", any(x.get("reason") == "wrong_peer" for x in r), [(x.get("type"), x.get("reason")) for x in r])
     async with websockets.connect(URL) as ws:
-        await ws.send(json.dumps(hs(sid="vc-call-h-probe-alice", target={"mode": "none", "peer_id": "alice"})))
+        await tx(ws, json.dumps(hs(sid="vc-call-h-probe-alice", target={"mode": "none", "peer_id": "alice"})))
         ack = await rx(ws)
         check("B-shaped other user/call id inherits nothing", (ack.get("latch") or {}).get("active") is False, ack.get("latch"))
 
     # --- v1 compat: unchanged flat verdicts, sample_rate 0 behaviour
     async with websockets.connect(URL) as ws:
-        await ws.send(json.dumps({"sample_rate": 16000, "session_id": "h-v1"}))
+        await tx(ws, json.dumps({"sample_rate": 16000, "session_id": "h-v1"}))
         ack = await rx(ws)
         msgs = await stream(ws, 6)
         vs = [m for m in msgs if "tier" in m]

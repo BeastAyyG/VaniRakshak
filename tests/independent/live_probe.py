@@ -30,10 +30,28 @@ def pcm(n=16000):
     return struct.pack("<%dh" % n, *[((i * 37) % 2000) - 1000 for i in range(n)])
 
 
+
+SEND_TIMEOUT_S = float(os.environ.get("H_SEND_TIMEOUT_S", "10"))
+_PENDING = {}
+
+
+async def tx(ws, data):
+    """Send with a hard timeout, then read whatever the server already sent so a burst never
+    leaves the server blocked on a full socket buffer (messages are kept for the next drain)."""
+    await asyncio.wait_for(ws.send(data), SEND_TIMEOUT_S)
+    if not isinstance(data, (bytes, bytearray)):
+        return  # control/handshake: the caller reads the reply itself
+    buf = _PENDING.setdefault(id(ws), [])
+    while True:
+        try:
+            buf.append(json.loads(await asyncio.wait_for(ws.recv(), 0.005)))
+        except (asyncio.TimeoutError, websockets.ConnectionClosed, ValueError):
+            return
+
 async def close_code(first, label):
     try:
         async with websockets.connect("ws://%s/ws/stream" % HP) as ws:
-            await ws.send(first)
+            await tx(ws, first)
             try:
                 await asyncio.wait_for(ws.recv(), 3)
             except websockets.ConnectionClosed:
@@ -46,11 +64,11 @@ async def close_code(first, label):
 
 async def healthy_session():
     async with websockets.connect("ws://%s/ws/stream" % HP) as ws:
-        await ws.send(json.dumps({"sample_rate": 16000, "session_id": "h-probe"}))
+        await tx(ws, json.dumps({"sample_rate": 16000, "session_id": "h-probe"}))
         ack = json.loads(await asyncio.wait_for(ws.recv(), 5))
-        got = []
         for _ in range(6):
-            await ws.send(pcm())
+            await tx(ws, pcm())
+        got = _PENDING.pop(id(ws), [])
         for _ in range(3):
             try:
                 got.append(json.loads(await asyncio.wait_for(ws.recv(), 5)))
