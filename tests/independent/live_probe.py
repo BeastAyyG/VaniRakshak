@@ -6,6 +6,7 @@ Checks real HTTP health and WebSocket behaviour: JSON-first stream, binary-first
 close 1003, non-object / bad-rate handshakes, and a healthy session afterwards.
 """
 import asyncio
+import os
 import json
 import struct
 import sys
@@ -80,5 +81,13 @@ async def main():
         check("healthy session after %s" % label, ack.get("type") == "session_ack", str(ack)[:80])
 
 
-asyncio.run(main())
+PROBE_TIMEOUT_S = float(os.environ.get("H_PROBE_TIMEOUT_S", "110"))
+try:
+    asyncio.run(asyncio.wait_for(main(), PROBE_TIMEOUT_S))
+except asyncio.TimeoutError:
+    print("FAIL - CLIENT TIMEOUT after %.0fs (client-side; check server liveness separately)" % PROBE_TIMEOUT_S, flush=True)
+    sys.exit(2)
+except (OSError, websockets.WebSocketException) as e:
+    print("FAIL - CLIENT/CONNECTION ERROR %r" % (e,), flush=True)
+    sys.exit(3)
 sys.exit(1 if fails else 0)
