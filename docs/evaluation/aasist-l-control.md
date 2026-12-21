@@ -1,6 +1,6 @@
 # AASIST-L control and replay adapter (draft, unapproved)
 
-Issue [#33](https://github.com/BeastAyyG/VaniRakshak/issues/33) · Branch `track/aasist-l` · Base `78680267796d5c13b9a09af1b35e5b0590c59827` · Consumes E's harness, issue #32, PR #40, commit `d7bb83a859ea49727f15c25bb23e06335f0e80e8`.
+Issue [#33](https://github.com/BeastAyyG/VaniRakshak/issues/33) · Branch `track/aasist-l` · Base `78680267796d5c13b9a09af1b35e5b0590c59827` · Consumes E's harness, issue #32, PR #40, commit `400ffb74c4c499fc1c16cf25fd9271a939e2a9f5` (previously `d7bb83a`).
 
 ## Status and limits
 
@@ -24,7 +24,7 @@ Issue [#33](https://github.com/BeastAyyG/VaniRakshak/issues/33) · Branch `track
 - Fail-closed loading (tested): missing keys, extra keys, wrong width (1024), wrong layer count (6-layer merge), single-layer head, wrong `hidden_state_indices`, wrong architecture, wrong head id, wrong frontend, wrong logit order or count, digest mismatch, tampered state dict, other protocol digest, unknown or missing payload fields, seed outside 42/43/44, non-finite calibration.
 - Historical `eer_threshold` and `operating_threshold` are never copied into a calibration (the protocol forbids borrowing thresholds).
 - **Valid length.** AASIST-L cannot mask frames: `forward` views the first `4 * (T // 4)` frames as four spectral nodes and BatchNorm sees every frame, so zero-padded input changes the logits (tested). E's registry therefore refuses partially padded input. `AasistLRunner` trims each sample to its valid frames (rule: `audio_guard.frame_mask`) and runs same-length groups. In eval mode this is exact: results equal the unpadded run, do not depend on padding content, and do not depend on batch composition (tested, atol 1e-5).
-- **Minimum length.** The head needs at least 4 frames (about 1,360 samples). E's mask rule keeps at least 1. The runner refuses shorter rows rather than guessing. **Request to E:** add a roster exclusion reason for audio below 1,360 valid samples.
+- **Minimum length.** The head needs at least 4 frames (about 1,360 samples). E's mask rule keeps at least 1. The runner refuses shorter rows rather than guessing. E added `too_short_for_head` at `400ffb7`: a roster row below 1,360 valid samples must be ineligible with that reason, and E's schema rejects it otherwise. The scorer also refuses such a row (`adapter.require_head_minimum`).
 
 ## Preprocessing semantics (protocol versus deployed scorer)
 
@@ -87,7 +87,7 @@ Real-checkpoint behaviour, WavLM features, codec chain, real-audio normalisation
 Prerequisite: a checkout of E's commit and `VR_PAIRED_EVAL_ROOT` pointing at it (PowerShell):
 
 ```powershell
-git -C <E-checkout> checkout d7bb83a859ea49727f15c25bb23e06335f0e80e8
+git -C <E-checkout> checkout 400ffb74c4c499fc1c16cf25fd9271a939e2a9f5
 $env:VR_PAIRED_EVAL_ROOT = "<E-checkout>"
 python -m pytest tests/aasist_l_control -q -p no:cacheprovider          # F, 47 synthetic tests
 python -m pytest vanirakshak-backend/tests/test_cm_aasist.py vanirakshak-backend/tests/test_ml_train_defaults.py vanirakshak-backend/tests/test_cm_finetuned_guard.py -q
@@ -105,6 +105,6 @@ Preconditions, all required: (1) owner sign-off of E's protocol (`Protocol.load(
 
 ## Handoff
 
-- **E:** please add an exclusion reason for audio below 1,360 valid samples; confirm that thresholds recorded as `calibration_id` strings stay opaque; decide how a control-only audit should report the absent head (today `missing_head` is correct but noisy); note that `scripts/gpu_pipeline.py` still uses its own threshold and codec paths.
+- **E:** done at `400ffb7` (`too_short_for_head`); confirm that thresholds recorded as `calibration_id` strings stay opaque; decide how a control-only audit should report the absent head (today `missing_head` is correct but noisy); note that `scripts/gpu_pipeline.py` still uses its own threshold and codec paths.
 - **G:** use `register_head_factory("mamba2_bidir", ...)` as E documents. Do not reuse AASIST-L's padded-input workaround: Mamba-2 masks, AASIST-L trims. Thresholds are per head and seed.
 - **H:** review `adapter.py` strictness, the dev-only calibration, and the preprocessing table above. Recompute decisions from rows with your own code. The 47 tests are shape and contract checks, not model evidence.

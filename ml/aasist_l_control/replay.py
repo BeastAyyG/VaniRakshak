@@ -61,6 +61,7 @@ def _score_row(runner: adapter.AasistLRunner, row: Mapping[str, Any], provider: 
                protocol: Protocol) -> Dict[str, Any]:
     t = _features_for(row, provider, protocol)
     feats = [torch.from_numpy(t[i].astype(np.float32))[None] for i in range(t.shape[0])]
+    adapter.require_head_minimum(int(row["valid_samples"]))
     vf = adapter.valid_frames_from_samples(int(row["valid_samples"]))
     t0 = time.perf_counter()
     logits = runner.logits(feats, [vf])

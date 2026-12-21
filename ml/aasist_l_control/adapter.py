@@ -109,6 +109,16 @@ def valid_frames_from_samples(valid_samples: int) -> int:
     return valid_frames_from_mask(audio_guard.frame_mask(valid_samples))
 
 
+def require_head_minimum(valid_samples: int) -> None:
+    """Defence in depth behind E's roster rule: a row below the head minimum must have been declared
+    ineligible with exclusion_reason ``too_short_for_head``. Reaching the scorer with one is an error."""
+    need = (MIN_VALID_FRAMES - 1) * 320 + 400
+    if int(valid_samples) < need:
+        raise AasistLAdapterError(
+            f"{valid_samples} valid samples is below the AASIST-L minimum {need}; the roster must declare "
+            "exclusion_reason too_short_for_head")
+
+
 class AasistLRunner:
     """Run a loaded AASIST-L head on 12 hidden-state tensors with per-sample valid lengths."""
 

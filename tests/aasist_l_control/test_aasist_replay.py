@@ -5,6 +5,7 @@ import copy
 
 import numpy as np
 import pytest
+import torch
 
 from ml.aasist_l_control import adapter, parity, replay
 from ml.paired_eval import audio_guard, scoring
@@ -186,9 +187,22 @@ def test_short_valid_length_rows_use_the_trimmed_frames_and_tiny_ones_fail_close
     payloads = {s: adapter.export(tiny_head(s), s, P) for s in P.seeds}
     run = replay.run_control(payloads, roster, provider, P)
     assert len(run.lock_predictions) > 0
-    roster_tiny = build_roster(P, valid_samples=400)  # 1 valid frame: protocol allows it, AASIST-L cannot run
-    with pytest.raises(adapter.AasistLAdapterError, match="valid frames"):
+    # E (400ffb7) rejects an eligible 400-sample trial at the roster: it must be too_short_for_head.
+    roster_tiny = build_roster(P, valid_samples=400)
+    with pytest.raises(SchemaError, match="too_short_for_head"):
         replay.run_control(payloads, roster_tiny, provider, P)
+    # Declared correctly, the rows are excluded and never scored (here that leaves nothing to calibrate on).
+    for r in roster_tiny:
+        r["eligible"], r["exclusion_reason"] = False, "too_short_for_head"
+    with pytest.raises(replay.ReplayError, match="development"):
+        replay.run_control(payloads, roster_tiny, provider, P)
+    # Defence in depth: the scorer itself refuses a short row that bypassed the roster check.
+    with pytest.raises(adapter.AasistLAdapterError, match="too_short_for_head"):
+        adapter.require_head_minimum(400)
+    adapter.require_head_minimum(1360)
+    runner = adapter.AasistLRunner(adapter.load(payloads[42], P))
+    with pytest.raises(adapter.AasistLAdapterError, match="valid frames"):  # runner keeps its own frame message
+        runner.logits([torch.zeros(1, 30, 768) for _ in range(12)], [3])
 
 
 # ---- normalisation / crop semantics per E's protocol; runtime difference documented ----------------
