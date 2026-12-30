@@ -1,0 +1,56 @@
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+    open-pull-requests-limit: 3
+    groups:
+      actions:
+        patterns: ["*"]
+
+  - package-ecosystem: pip
+    directories:
+      - /
+      - /backend
+      - /ml
+      - /vanirakshak-backend
+      - /voip-sip-screening
+    schedule:
+      interval: monthly
+    open-pull-requests-limit: 3
+    groups:
+      python:
+        patterns: ["*"]
+
+  - package-ecosystem: npm
+    directories:
+      - /
+      - /frontend
+      - /voip-turn
+    schedule:
+      interval: monthly
+    open-pull-requests-limit: 3
+    groups:
+      npm:
+        patterns: ["*"]
+
+  - package-ecosystem: gradle
+    directory: /vanirakshak-android
+    schedule:
+      interval: monthly
+    open-pull-requests-limit: 3
+    groups:
+      gradle:
+        patterns: ["*"]
+
+  - package-ecosystem: docker
+    directories:
+      - /frontend
+      - /vanirakshak-backend
+    schedule:
+      interval: monthly
+    open-pull-requests-limit: 3
+    groups:
+      docker:
+        patterns: ["*"]
